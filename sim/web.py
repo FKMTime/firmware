@@ -78,7 +78,7 @@ def main():
         server = monkey.Server(Path(args.mc).expanduser(), srv_port, out)
         server.start()
     base = 20000 + args.job * 10
-    ports = dict(http=base, uart1=base + 1, control=base + 2, tap=base + 3)
+    ports = dict(http=base, uart1=base + 1, control=base + 2, cosim=base + 3)
     stackmat = monkey.Stackmat(ports["uart1"])
     emu = monkey.Emu(bin_, elf, ports, out / "firmware.log", hw=args.hw)
     hub = Hub()

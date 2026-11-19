@@ -1,6 +1,6 @@
 #!/bin/sh
-# Builds the `sim` firmware against the esp-emu patched crates (with the bus tap) and runs it in
-# esp-emu with the host device models (sim/bus.py). The patches are in sim/patches/.
+# Builds the `sim` firmware against the esp-emu patched crates and runs it in esp-emu with the
+# host device models on its co-simulation bus (sim/bus.py). The patches are in sim/patches/.
 #   sim/run.sh                 mdns finds the server
 #   SIM_WS_URL=ws://192.168.4.1:8080 sim/run.sh     fixed url (192.168.4.1 = this machine)
 #   SIM_PROVISION=1 sim/run.sh  no seeded Wi-Fi: AP provisioning, panel on http://127.0.0.1:18080
@@ -8,8 +8,8 @@
 #   SIM_BLE=tcp:localhost:9544 sim/run.sh   BLE through a Bumble controller (sim/ble_*.py)
 #   SIM_HW=v3 sim/run.sh       v3 hardware (HD44780 behind the shift registers) instead of v4
 #   SIM_HW=v5 sim/run.sh       v5 hardware (AXP2101 PMIC instead of the BQ27441 gauge)
-#   SIM_CLIPPY=1 sim/run.sh   clippy the sim build (it needs the patched esp-hal)
-#   SIM_BUILD_ONLY=1, SIM_HTTP_PORT/SIM_UART1_PORT/SIM_CONTROL_PORT/SIM_TAP_PORT: ports
+#   SIM_CLIPPY=1 sim/run.sh   clippy the sim build
+#   SIM_BUILD_ONLY=1, SIM_HTTP_PORT/SIM_UART1_PORT/SIM_CONTROL_PORT/SIM_COSIM_PORT: ports
 # Extra arguments go to esp-emu (e.g. --timeout 60s).
 set -eu
 cd "$(dirname "$0")/.."
@@ -42,11 +42,11 @@ if [ -n "${SIM_WIFIMANAGER:-}" ]; then
 fi
 if [ -n "${SIM_CLIPPY:-}" ]; then
     # shellcheck disable=SC2086
-    ESP_SIM_TAP=1 CARGO_TARGET_DIR=$T cargo clippy --no-default-features --features $HW,sim $PATCHES -- -D warnings
+    CARGO_TARGET_DIR=$T cargo clippy --no-default-features --features $HW,sim $PATCHES -- -D warnings
     exit
 fi
 # shellcheck disable=SC2086
-ESP_SIM_TAP=1 CARGO_TARGET_DIR=$T cargo build -r --no-default-features --features $HW,sim $PATCHES
+CARGO_TARGET_DIR=$T cargo build -r --no-default-features --features $HW,sim $PATCHES
 cp "$T/Cargo.lock.bak" Cargo.lock
 rmdir "$LOCK"
 trap - EXIT
@@ -60,4 +60,4 @@ espflash save-image --chip esp32c3 --merge --partition-table partitions.csv "$EL
 # firmware port 80 (its own AP while provisioning) on host :18080; `reset` on :5557 keeps flash
 exec python3 sim/bus.py run --hw "$HW" --bin "$T/sim.bin" --elf "$ELF" \
     --http "${SIM_HTTP_PORT:-18080}" --uart1 "${SIM_UART1_PORT:-5556}" \
-    --control "${SIM_CONTROL_PORT:-5557}" --tap "${SIM_TAP_PORT:-5558}"
+    --control "${SIM_CONTROL_PORT:-5557}" --cosim "${SIM_COSIM_PORT:-5558}"

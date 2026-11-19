@@ -67,6 +67,13 @@ pub struct Board {
     pub buttons_shifter: adv_shift_registers::wrappers::ShifterValue,
     #[cfg(feature = "v3")]
     pub lcd: adv_shift_registers::wrappers::ShifterValue,
+
+    /// the console the simulator's commands come in on
+    #[cfg(feature = "sim")]
+    pub usb_device: esp_hal::peripherals::USB_DEVICE<'static>,
+    /// unconnected on the PCB: the simulated button matrix's row handshake (see `sim`)
+    #[cfg(all(feature = "v3", feature = "sim"))]
+    pub matrix_ack: Input<'static>,
 }
 
 #[cfg(feature = "v4")]
@@ -177,6 +184,8 @@ impl Board {
             pads,
             #[cfg(feature = "v5")]
             pmic_irq,
+            #[cfg(feature = "sim")]
+            usb_device: peripherals.USB_DEVICE,
         }
     }
 }
@@ -258,6 +267,10 @@ impl Board {
 
             buttons_shifter,
             lcd,
+            #[cfg(feature = "sim")]
+            usb_device: peripherals.USB_DEVICE,
+            #[cfg(feature = "sim")]
+            matrix_ack: Input::new(peripherals.GPIO7, InputConfig::default()),
         }
     }
 }

@@ -1,35 +1,46 @@
 # Running the firmware in esp-emu
 
-[esp-emu](https://github.com/espressif/esp-emulator) (Espressif, beta, closed source) runs the real
-ESP32-C3 image with Wi-Fi. The firmware runs its real drivers: the bus tap in the patched esp-hal
-(`sim/patches/`, `ESP_SIM_TAP=1`) hands every GPIO, I2C, SPI and ADC access to the host over
-esp-emu's UART0 socket, where `sim/bus.py` wires the device models of `sim/devices.py` like the
-PCB does (`SIM_HW=v3|v4|v5`, `--hw v3|v4|v5`; v4 is the default, v5 is v4 with the AXP2101):
+[esp-emu](https://github.com/espressif/esp-emulator) (Espressif, 1.1.0) runs the real ESP32-C3
+image with Wi-Fi. The firmware runs its real drivers against the board's devices: `sim/bus.py` is
+the board on esp-emu's co-simulation bus (`--cosim-tcp`, framing in `sim/cosim.py`). It claims
+the pads the PCB wires (`SIM_HW=v3|v4|v5`, `--hw v3|v4|v5`; v4 is the default, v5 is v4 with the AXP2101), answers the I2C and SPI
+transactions, follows the pins it watches and drives the inputs on the emulated clock, around the
+device models of `sim/devices.py`:
 
 | Real device | Model on the host |
 |---|---|
 | v4 OLED (I2C 0x3C) | SSD1309 page-addressing GRAM, printed to the console (half blocks) when it changes |
-| v3 LCD | 74HC595 chain decoded from the GPIO10/21/1 (data/clock/latch) edges → HD44780 on the second register (RS, E, DB4–7, backlight): 8-bit power-on state, 4-bit nibble pairing, DDRAM/CGRAM, entry mode/shift; a transfer starting within the busy time (37/41 µs, 1.52 ms for clear/home) is lost. Printed as a 16×2 box |
-| RFID | MFRC522 register model (v4: I2C 0x28, v3: SPI with CS from the shift register) answering the real esp-hal-mfrc522 driver: REQA/anticollision/select/HLTA, MFAuthent against the card's sector trailer, MIFARE read/write. `card <uid>` holds a 1K card in the field for 3 s; what is written to a card stays on it |
-| Buttons | `btn <1-4> [ms]` (1 inspect, 2 delegate, 3 submit, 4 penalty). v4: GPIO0–3 pulses, timed in emulated time by the tap; v3: the matrix (shift register row × GPIO3) answered per scan |
-| Battery | `bat <0-100>` (starts at 100). v4: BQ27441 on I2C 0x55; v5: AXP2101 on I2C 0x34 (cell present, no USB, IRQ line never asserted); v3: ADC1 channel 2 through the divider |
+| v3 LCD | 74HC595 chain decoded from the GPIO10/21/1 (data/clock/latch) edges, each at its emulated time → HD44780 on the second register (RS, E, DB4–7, backlight): 8-bit power-on state, 4-bit nibble pairing, DDRAM/CGRAM, entry mode/shift; a transfer starting within the busy time (37/41 µs, 1.52 ms for clear/home) is lost. Printed as a 16×2 box |
+| RFID | MFRC522 register model (v4: I2C 0x28, v3: SPI while the shift register's CS output is low) answering the real esp-hal-mfrc522 driver: REQA/anticollision/select/HLTA, MFAuthent against the card's sector trailer, MIFARE read/write. `card <uid>` holds a 1K card in the field for 3 s; what is written to a card stays on it |
+| Buttons | `btn <1-4> [ms]` (1 inspect, 2 delegate, 3 submit, 4 penalty). v4: GPIO0–3 high for `ms` of emulated time, from 5 ms after the command; v3: the matrix (shift register row × GPIO3), see below |
+| Battery | `bat <0-100>` (starts at 100). v4: BQ27441 on I2C 0x55; v5: AXP2101 on I2C 0x34 (cell present, no USB, IRQ line never asserted); v3: the divider's voltage on GPIO2 (ADC1 channel 2), read by esp-emu's ADC model (`bus.py` evens out its calibration curve) |
 | Stackmat | the real UART1 driver; `sim/stackmat.py` plays the timer |
 | Wi-Fi setup | the host writes Wi-Fi + server url into the image's NVS partition (`bus.py nvs`, esp-nvs-partition-tool); the firmware also adds itself to the server (`auto_add`) |
-| BLE | starts (patched esp-radio), but esp-emu never answers its HCI commands: no BLE flows yet |
+| BLE | starts (patched esp-radio), but esp-emu never answers its HCI commands: no BLE flows yet (see below) |
 | Sleep | off |
 
-The firmware's `sim` feature (`SIM_CLIPPY=1 sim/run.sh` lints it) only adds what the host can't see: `state` (the `@state` line the
-scripts read, v3 also with lcd_v3's change cache as `lcdtext`), `heap` (current/peak/capacity,
-also available during provisioning), and `wifi off|on` (radio torn down
-/ restarted), read from the tap's console frames; it needs the patched esp-hal. Faults the host
-injects: `lcd glitch|drop|reset|slow <n>` (below), `rfid error [n]` (parity errors on the next
-transceives), `i2c nack <addr hex> [n]`. `tap stats` prints the tap's traffic and round-trip times.
+The firmware's `sim` feature (`SIM_CLIPPY=1 sim/run.sh` lints it) only adds what the host can't
+see: `state` (the `@state` line the scripts read, v3 also with lcd_v3's change cache as
+`lcdtext`), `heap` (current/peak/capacity, also available during provisioning), and `wifi off|on`
+(radio torn down / restarted), read from the console (the USB-Serial/JTAG, esp-emu's stdin), and
+the v3 matrix handshake below. Faults the host injects: `lcd glitch|drop|reset` (below),
+`rfid error [n]` (parity errors on the next transceives), `i2c nack <addr hex> [n]`.
 
-`sim/run.sh` builds against patched copies of esp-hal (esp-emu never sets the interrupt matrix
-status registers, which esp-hal relies on; the bus tap) and esp-radio (BLE bring-up behind the
-ESP-IDF names esp-emu intercepts), without touching `Cargo.lock`. The patches are in
-`sim/patches/` (see its README); the patched crates go to `target/sim-patches/`. Control port
-`127.0.0.1:5557` takes `reset` (flash kept).
+The v3 button matrix: on every latch the host drives GPIO3 for the row the first shift register
+selects. It hears the latch only after esp-emu has passed it on, long after the firmware's next
+instruction reads GPIO3, so it also drives the row's parity on GPIO7 (unconnected on the PCB),
+and the sim build waits for that (at most 5 ms) before reading the row. Those waits slow v3 down
+to about 2/3 of real time.
+
+On v3 the SPI controller puts no chip select on a pad (the MFRC522's is a shift register
+output), so esp-emu routes its transfers by a GPIO chip select's level: the board names the latch
+pad (low outside the latch pulse) as one, and listens while the chain's CS output is low.
+
+`sim/run.sh` builds against patched copies of esp-hal (an I2C check esp-emu's model trips) and
+esp-radio (BLE bring-up behind the ESP-IDF names esp-emu intercepts), without touching
+`Cargo.lock`. The patches are in `sim/patches/` (see its README); the patched crates go to
+`target/sim-patches/`. Control port `127.0.0.1:5557` takes `reset` (flash kept). esp-emu's own
+log goes to `target/sim-<hw>.emu.log` (`firmware.emu.log` beside a monkey run's `firmware.log`).
 
 ## Run
 
@@ -56,10 +67,11 @@ which doesn't get answers through esp-emu's relay on macOS. Cards in micro-conne
 | `lcd glitch` | one E edge lost (noise): every later byte pairs the wrong nibbles |
 | `lcd drop` | one write lost |
 | `lcd reset` | module brownout: back to 8-bit, display off, while the MCU keeps running |
-| `lcd cpu <n>` | back-to-back pin writes (no wait between them, < 50 µs apart) count n× closer for the LCD's timing. Through the tap one pin change costs ~2.6 µs of emulated time, ~20× a real C3's bit-banging, so `lcd cpu 20` puts the gap between a character and the next command where real hardware has it (~20 µs, inside the controller's 37–41 µs busy time) |
 | `lcd stats` | writes lost to the busy time and the least slack seen since the last `stats` |
 
-The fuzzer injects the first three on v3; `sim/scenarios/lcd-heal.json` checks each heals.
+The LCD sees the C3's own bit-banging speed: esp-emu stamps each edge of a watched pin with its
+emulated time. The fuzzer injects the first three on v3; `sim/scenarios/lcd-heal.json` checks each
+heals.
 
 ## In a browser
 
@@ -81,17 +93,19 @@ curl -X POST http://127.0.0.1:18080/setup \
 printf 'reset\n' | nc 127.0.0.1 5557                          # reboots straight onto the saved Wi-Fi
 ```
 
-esp-emu joins the firmware's AP and gets a lease from its DHCP server (`RUST_LOG=debug` shows it);
+esp-emu joins the firmware's AP and gets a lease from its DHCP server (`RUST_LOG=debug` logs it);
 the panel is forwarded to `127.0.0.1:18080`. Bad setups (invalid JSON, wrong password, unknown
 network) are logged and the AP keeps running.
 
 ## BLE (not working yet)
 
-`SIM_BLE=tcp:localhost:9544 sim/run.sh` connects the firmware to a Bumble controller, e.g.
-`venv/bin/python sim/ble_phone.py` (Bumble, see `sim/patches/README.md`) (a "phone" for BLE provisioning). esp-emu
-intercepts the patched esp-radio and receives the first HCI command (`BLE HCI: Reset`), but never
-calls esp-radio's `notify_host_recv`/`notify_host_send_available`, so no response arrives and the
-host stack waits forever. AP provisioning keeps working next to it.
+esp-emu 1.1.0 does not run BLE for esp-radio firmware yet (esp-emulator issue #44). It intercepts
+the patched esp-radio and receives the first HCI command (`BLE HCI: Reset`), but never calls
+esp-radio's `notify_host_recv`/`notify_host_send_available`, so no response arrives and the host
+stack waits forever; AP provisioning keeps working next to it. `SIM_BLE=tcp:localhost:9544
+sim/run.sh` would connect the firmware to a Bumble controller, e.g. `venv/bin/python
+sim/ble_phone.py` (Bumble, see `sim/patches/README.md`, a "phone" for BLE provisioning), but with
+`--ble-hci` esp-emu 1.1.0 hangs before it runs the firmware.
 
 A solve: `card 69420`, `btn 1`, stackmat `start` … `stop`, `btn 3`, `card 3004425529`, `card 69420`.
 
@@ -181,4 +195,4 @@ timer before releasing it; the old success must not cover the new attempt with a
 Failures land in `sim/out/<seed>/` (actions, firmware log with timestamps, server log). Needs a
 built micro-connector (`cargo build --bins` in it; `--mc` path). The `state` sim command prints the
 machine-readable line the monkey reads. Not covered: pads (`timer-func`), BLE, Wi-Fi drops (esp-emu
-can't drop the link), real display/RFID timing.
+can't drop the link), real OLED/RFID timing.

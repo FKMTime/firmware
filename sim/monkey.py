@@ -24,7 +24,7 @@ import threading
 import time
 from pathlib import Path
 
-from bus import Emu  # esp-emu + the bus tap and device models
+from bus import Emu  # esp-emu with the board's device models
 
 ROOT = Path(__file__).resolve().parent.parent
 OUT = ROOT / "sim" / "out"
@@ -308,7 +308,7 @@ class Run:
         self.dir.mkdir(parents=True)
         job += args.job_base
         base = 20000 + job * 10
-        self.ports = dict(http=base, uart1=base + 1, control=base + 2, tap=base + 3)
+        self.ports = dict(http=base, uart1=base + 1, control=base + 2, cosim=base + 3)
         self.server_extra = getattr(args, "server_extra", None)
         self.server = Server(Path(args.mc).expanduser(), SRV_PORT + job, self.dir,
                              extra=self.server_extra)
