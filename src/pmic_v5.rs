@@ -16,7 +16,6 @@ const CHIP_ID: u8 = 0x4A;
 mod reg {
     pub const STATUS1: u8 = 0x00;
     pub const CHIP_ID: u8 = 0x03;
-    pub const INPUT_LIMIT: u8 = 0x16;
     pub const CHARGER_GAUGE: u8 = 0x18;
     pub const PWRON_STATUS: u8 = 0x20;
     pub const PWROFF_EN: u8 = 0x22;
@@ -30,7 +29,6 @@ mod reg {
     pub const IRQ_ENABLE: u8 = 0x40;
     /// 0x48..=0x4A, write 1 to clear
     pub const IRQ_STATUS: u8 = 0x48;
-    pub const TS_CTRL: u8 = 0x50;
     pub const ICC: u8 = 0x62;
     pub const CV: u8 = 0x64;
     pub const CHGLED: u8 = 0x69;
@@ -250,30 +248,6 @@ impl Axp2101 {
         self.bus().write(ADDR, &[reg::IRQ_ENABLE, a, b, c]).await?;
         self.clear_irqs(0xFF_FFFF).await
     }
-
-    async fn log_registers(&self) -> Result<(), Error> {
-        let [on, off] = self.read_n::<2>(reg::PWRON_STATUS).await?;
-        log::info!("AXP2101: power-on source {on:#04x}, last power-off source {off:#04x}");
-        for r in [
-            reg::INPUT_LIMIT,
-            reg::CHARGER_GAUGE,
-            reg::PWROFF_EN,
-            reg::VSYS_OFF,
-            reg::KEY_LEVELS,
-            reg::TS_CTRL,
-            reg::ICC,
-            reg::CV,
-            reg::CHGLED,
-            reg::DCDC_EN,
-            reg::DCDC1_V,
-            reg::LDO_EN0,
-            reg::LDO_EN1,
-            reg::ALDO3_V,
-        ] {
-            log::info!("AXP2101: reg {r:#04x} = {:#04x}", self.read(r).await?);
-        }
-        Ok(())
-    }
 }
 
 static FOUND: AtomicBool = AtomicBool::new(false);
@@ -291,10 +265,8 @@ pub async fn init(i2c: SharedI2C) -> Option<Axp2101> {
         if id != CHIP_ID {
             log::warn!("AXP2101: unexpected chip id {id:#04x} (expected {CHIP_ID:#04x})");
         }
-        pmic.log_registers().await?;
         pmic.stay_off_after_battery_insert().await?;
-        pmic.configure().await?;
-        pmic.log_registers().await
+        pmic.configure().await
     };
     match res.await {
         Ok(()) => {
