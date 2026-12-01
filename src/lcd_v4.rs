@@ -22,6 +22,11 @@ type Text = heapless::String<256>;
 const EVENT_TIMEOUT: Duration = Duration::from_secs(30);
 /// Idle redraw-free tick: the sleep check.
 const IDLE_TICK: Duration = Duration::from_secs(1);
+/// The idle screen dims after this long without a state change (saves panel current).
+const DIM_AFTER: Duration = Duration::from_secs(30);
+/// Contrast of the init sequence, and the dimmed one.
+const CONTRAST: u8 = 0x80;
+const DIM_CONTRAST: u8 = 0x10;
 
 async fn flush(oled: &mut Ssd1309<SharedI2C>) {
     match with_timeout(Duration::from_millis(1500), oled.flush()).await {
@@ -35,13 +40,24 @@ async fn flush(oled: &mut Ssd1309<SharedI2C>) {
     }
 }
 
+/// Whether the panel took the new contrast.
+async fn set_contrast(oled: &mut Ssd1309<SharedI2C>, contrast: u8) -> bool {
+    match with_timeout(Duration::from_millis(500), oled.set_contrast(contrast)).await {
+        Ok(Ok(())) => true,
+        _ => {
+            log::error!("OLED contrast {contrast:#04x} not set");
+            false
+        }
+    }
+}
+
 async fn init(i2c: SharedI2C, mut display_rst: Output<'static>) -> Ssd1309<SharedI2C> {
     let mut oled = Ssd1309::new(i2c);
     if let Err(e) = oled.init(&mut display_rst).await {
         log::error!("Disp init error: {e:?} (but continuing i guess)");
         error_log::add_error(codes::LCD_INIT_FAILED);
     }
-    flush(&mut oled).await; // clear the panel's power-up content
+    flush(&mut oled).await; // retries the blank frame if init could not send it
     oled
 }
 
@@ -83,11 +99,15 @@ pub async fn lcd_task(
     let mut live = Live::Idle;
     let mut last_update = Instant::now();
     let (mut state_changed, mut rerender) = (true, true);
+    let mut dimmed = false;
     loop {
         if state_changed {
             state_changed = false;
             rerender = true;
             last_update = Instant::now();
+            if dimmed {
+                dimmed = !set_contrast(&mut oled, CONTRAST).await;
+            }
             if power::is_sleeping() {
                 power::wake();
                 log::warn!("Sleep wakeup!");
@@ -149,7 +169,14 @@ pub async fn lcd_task(
                     .solve
                     .update(|s| s.scene = Scene::AutoSetupWait);
             }
-            Event::Tick => sleep_check(&mut oled, global_state, last_update).await,
+            Event::Tick => {
+                if !dimmed && live == Live::Idle && last_update.elapsed() >= DIM_AFTER {
+                    dimmed = set_contrast(&mut oled, DIM_CONTRAST).await;
+                }
+                sleep_check(&mut oled, global_state, last_update).await;
+            }
+            // the sleep screen stays until a real wake
+            Event::Redraw => rerender = !power::is_sleeping(),
         }
     }
 }
@@ -181,6 +208,17 @@ async fn sleep_check(
             ui::SMALL_FONT,
         );
         flush(oled).await;
+        // v5: off like the power key (only SW1 turns it on again); wake from deep sleep is a
+        // reboot anyway, and the PMIC off draws next to nothing
+        #[cfg(feature = "v5")]
+        if let Some(pmic) = crate::pmic_v5::get(*oled.i2c()) {
+            log::warn!("Idle for {DEEPER_SLEEP_AFTER_MS} ms");
+            crate::pmic_v5::turn_off(pmic).await;
+            // still here: the PMIC did not take it, deep sleep instead
+            if let Err(e) = pmic.prepare_deep_sleep().await {
+                log::error!("AXP2101 deep sleep prep failed: {e:?}");
+            }
+        }
         power::enter_deep_sleep();
     }
 }
