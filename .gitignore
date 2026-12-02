@@ -9,3 +9,4 @@ target/
 dist/
 sim/out/
 venv
+__pycache__/
