@@ -3,5 +3,5 @@
 [10, "emu", "lcd drop"], [10, "btn", 3, 3400], [10, "expect", "scene", "WaitingForCompetitor"], [6000, "expect", "lcd", 0],
 [10, "emu", "lcd reset"], [10, "card", 69420], [10, "expect", "scene", "CompetitorInfo"], [6000, "expect", "lcd", 0],
 [10, "btn", 3, 3400], [10, "expect", "scene", "WaitingForCompetitor"], [10, "card", 69420], [10, "expect", "scene", "CompetitorInfo"], [6000, "expect", "lcd", 0], [10, "emu", "lcd stats"],
-[10, "btn", 1, 150], [10, "expect", "scene", "Inspection"], [1500, "stk", "start"], [10, "expect", "scene", "Timer"], [10, "emu", "lcd glitch"], [7000, "expect", "lcd", 0], [10, "stk", "stop"], [10, "expect", "scene", "Finished"], [10, "stk", "reset"], [10, "btn", 3, 3400], [10, "expect", "scene", "WaitingForCompetitor"]
+[10, "btn", 1, 150], [10, "expect", "scene", "Inspection"], [1500, "stk", "start"], [10, "expect", "scene", "Timer"], [10, "emu", "lcd glitch"], [7000, "expect", "lcd", 0], [10, "stk", "stop"], [10, "expect", "scene", "Finished"], [10, "stk", "reset"], [10, "btn", 3, 3400], [300, "btn", 3, 150], [10, "expect", "scene", "WaitingForCompetitor"]
 ]}
