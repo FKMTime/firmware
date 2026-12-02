@@ -73,14 +73,6 @@ esp-emu 1.1.0 runs the emulated clock unpaced while EN is low: it floods `ClockS
 board needs up to a second to catch up after a power-on. While off, SW1 is timed on the host's
 clock.
 
-Known issue: about one v5 boot in ten, some firmware tasks stop being woken (the console task's
-10 ms timer, the websocket: `state` gets no answer, the server drops the station) while others
-run on (RFID polling, the PMIC loop, the OLED). It needs `pmic_task`'s
-`select(irq_pin.wait_for_falling_edge(), Timer::at(next))` on GPIO5, even with no edge ever on
-the line: with that line replaced by the timer alone, 60 boots in a row ran clean. Whether
-esp-emu's GPIO interrupt model or esp-hal/esp-rtos loses the wake-up is open (a real v5 would
-tell). `monkey.py` reports it as "no answer to `state`"; a power cycle gets the station back.
-
 ## Run
 
 ```sh
@@ -167,11 +159,17 @@ long presses and Wi-Fi outages are in the firmware's time, so a busy machine tha
 slower than real time does not squeeze them (a step waits at most 3× as long in real time). Replay files always run every step, including assertions after a long
 delegate timeout; `--minutes` limits generated fuzz runs only.
 
-Every few actions it checks liveness (answers `state`, no unexpected reboot/panic, heap bound) and
-state invariants; every `--chunk` actions it runs a recovery probe: get back to idle the way a user
-would, then a full solve that the server must receive exactly once with the stackmat's time.
-Solves the server got during the abuse must be consistent (known competitor, a time the stackmat
-showed, one payload per session id).
+Every few actions it checks liveness (answers `state` within seconds of the firmware's time, no
+unexpected reboot/panic, heap bound) and state invariants; every `--chunk` actions it runs a
+recovery probe: get back to idle the way a user would, then a full solve that the server must
+receive exactly once with the stackmat's time. Solves the server got during the abuse must be
+consistent (known competitor, a time the stackmat showed, one payload per session id).
+
+Joining Wi-Fi stops all firmware tasks for about 1.5 s of the firmware's time, on every board:
+the Wi-Fi driver derives the WPA2 key from the passphrase (PBKDF2-SHA1) in a thread of higher
+priority than the one that runs the tasks, and the console answers once it is done. On a busy
+machine that pause lasts several seconds of real time, which is why the `state` timeout counts
+emulated time.
 
 ```sh
 python3 sim/monkey.py --seeds 1-40 --jobs 4 --minutes 5      # campaign (builds one image per job)

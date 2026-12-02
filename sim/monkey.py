@@ -340,9 +340,12 @@ class Run:
 
     # helpers
     def state(self, timeout=4.0) -> dict:
-        t0 = time.monotonic()
+        """`timeout` is emulated seconds: a busy host runs the emulator several times slower than
+        real time, and the console is quiet for ~1.5 s of every Wi-Fi association anyway (the
+        driver derives the WPA2 key at a higher priority than the firmware's tasks)."""
+        t0, waited, last = time.monotonic(), 0, self.emu.board.now
         self.emu.send("state")
-        while time.monotonic() - t0 < timeout:
+        while waited < timeout * 1e9:
             for line in self.emu.since(t0):
                 if line.startswith("@state "):
                     st = dict(kv.split("=", 1) for kv in line[7:].split() if "=" in kv)
@@ -351,7 +354,15 @@ class Run:
                         self.emu.send("screen")
                         raise Failure(f"LCD shows other text than the firmware wrote for {st['lcd']} ms")
                     return st
+            if self.emu.proc.poll() is not None:
+                self.check_alive()
+            if time.monotonic() - t0 > timeout * SLOW * 10:
+                raise Failure(f"no answer to `state`: the emulated clock moved {waited / 1e9:.1f} s "
+                              f"in {time.monotonic() - t0:.0f} s")
             time.sleep(0.05)
+            now = self.emu.board.now
+            waited += now - last if now >= last else now  # a reset starts the clock from 0
+            last = now
         raise Failure(f"no answer to `state` within {timeout}s (hang?)")
 
     def check_alive(self):
