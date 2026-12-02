@@ -61,19 +61,32 @@ mod pmic_v5;
 mod qa;
 
 pub fn custom_rng(buf: &mut [u8]) -> Result<(), getrandom::Error> {
-    for chunk in buf.chunks_mut(4) {
+    // SAFETY: `buf` is valid for writes of its length
+    unsafe { __getrandom_v03_custom(buf.as_mut_ptr(), buf.len()) }
+}
+
+/// getrandom's custom backend (`getrandom_backend="custom"` in .cargo/config.toml): the hardware
+/// RNG. `dest` may be uninitialised, so it is only written through the pointer.
+#[unsafe(no_mangle)]
+unsafe extern "Rust" fn __getrandom_v03_custom(
+    dest: *mut u8,
+    len: usize,
+) -> Result<(), getrandom::Error> {
+    for start in (0..len).step_by(4) {
         let random_u32 = unsafe { &*esp_hal::peripherals::RNG::PTR }
             .data()
             .read()
             .bits();
 
-        let len = chunk.len();
-        chunk[..].copy_from_slice(&random_u32.to_be_bytes()[..len]);
+        let n = (len - start).min(4);
+        // SAFETY: the caller hands out `len` writable bytes at `dest`
+        unsafe {
+            core::ptr::copy_nonoverlapping(random_u32.to_be_bytes().as_ptr(), dest.add(start), n)
+        };
     }
 
     Ok(())
 }
-getrandom::register_custom_getrandom!(custom_rng);
 esp_bootloader_esp_idf::esp_app_desc!();
 
 /// Uptime after which a crash no longer counts as part of a crash loop.

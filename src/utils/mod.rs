@@ -99,7 +99,7 @@ pub fn set_brownout_detection(state: bool) {
 
 pub fn get_random_u64() -> u64 {
     let mut buf = [0; 8];
-    _ = getrandom::getrandom(&mut buf);
+    _ = getrandom::fill(&mut buf);
     u64::from_be_bytes(buf)
 }
 
