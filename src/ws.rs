@@ -717,6 +717,29 @@ async fn write_frame(socket: &mut Socket<'_, '_>, frame: Option<&[u8]>) -> Resul
     }
 }
 
+/// Sets the volume the server sent and saves it. The settings come with every server status,
+/// so flash is written only when the volume actually changes.
+#[cfg(feature = "v4")]
+async fn set_buzzer_volume(global_state: &GlobalState, volume: u8) {
+    let volume = volume.clamp(
+        crate::consts::BUZZER_VOLUME_MIN,
+        crate::consts::BUZZER_VOLUME_MAX,
+    );
+    let changed = crate::state::SETTINGS
+        .write(|s| core::mem::replace(&mut s.buzzer_volume, volume) != volume);
+    if !changed {
+        return;
+    }
+    if let Err(e) = global_state
+        .nvs
+        .set(&crate::consts::NVS_BUZZER_VOLUME, volume)
+        .await
+    {
+        log::error!("Cannot save buzzer volume to NVS: {e:?}");
+        crate::log_once!(codes::NVS_BUZZER_VOLUME_WRITE_FAILED);
+    }
+}
+
 /// Side effects of a received packet; tagged ones also go to the waiting request.
 async fn handle_packet(
     global_state: GlobalState,
@@ -733,6 +756,7 @@ async fn handle_packet(
             secure_rfid,
             auto_setup,
             sound_enabled,
+            volume,
         } => {
             let (sign_key, pending) =
                 crate::state::SETTINGS.read(|s| (s.sign_key, s.sign_key_pending));
@@ -771,6 +795,12 @@ async fn handle_packet(
                 s.secure_rfid = *secure_rfid;
                 s.auto_setup = *auto_setup;
             });
+            #[cfg(feature = "v4")]
+            if let Some(volume) = volume {
+                set_buzzer_volume(&global_state, *volume).await;
+            }
+            #[cfg(not(feature = "v4"))]
+            let _ = volume;
         }
         TimerPacketInner::ApiError(e) => {
             global_state
@@ -808,21 +838,7 @@ async fn handle_packet(
         #[cfg(feature = "v4")]
         TimerPacketInner::SetDeviceSettings {
             volume: Some(volume),
-        } => {
-            let volume = (*volume).clamp(
-                crate::consts::BUZZER_VOLUME_MIN,
-                crate::consts::BUZZER_VOLUME_MAX,
-            );
-            crate::state::SETTINGS.write(|s| s.buzzer_volume = volume);
-            if let Err(e) = global_state
-                .nvs
-                .set(&crate::consts::NVS_BUZZER_VOLUME, volume)
-                .await
-            {
-                log::error!("Cannot save buzzer volume to NVS: {e:?}");
-                crate::log_once!(codes::NVS_BUZZER_VOLUME_WRITE_FAILED);
-            }
-        }
+        } => set_buzzer_volume(&global_state, *volume).await,
         TimerPacketInner::DumpCrashLog => owed.crash_log = true,
         _ => {}
     }

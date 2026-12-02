@@ -114,6 +114,10 @@ pub enum TimerPacketInner {
         secure_rfid: bool,
         auto_setup: bool,
         sound_enabled: bool,
+        /// Buzzer volume the server set for every station; `None` (or a server that doesn't
+        /// send it) keeps the volume from the station's menu.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        volume: Option<u8>,
     },
     Battery {
         level: Option<f64>,
