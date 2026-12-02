@@ -476,6 +476,36 @@ mod tests {
         };
         assert_eq!(r.possible_groups.len(), 1);
     }
+
+    #[test]
+    fn device_settings_volume_is_optional_and_round_trips() {
+        let settings = |extra: &str| {
+            format!(
+                r#"{{"data":{{"device_settings":{{"added":true,"locales":[],"default_locale":"en","fkm_token":1,"secure_rfid":false,"auto_setup":false,"sound_enabled":false{extra}}}}}}}"#
+            )
+        };
+        let volume = |json: &str| {
+            let n: new::TimerPacket = from_str(json).unwrap();
+            let new::TimerPacketInner::DeviceSettings { volume, .. } = n.data else {
+                panic!()
+            };
+            volume
+        };
+
+        let json = settings(r#","volume":0"#);
+        assert_eq!(volume(&json), Some(0));
+        let n: new::TimerPacket = from_str(&json).unwrap();
+        assert_eq!(
+            from_str::<Value>(&to_string(&n).unwrap()).unwrap()["data"]["device_settings"]
+                ["volume"],
+            0
+        );
+
+        assert_eq!(volume(&settings("")), None);
+        // older firmware still reads settings that carry the field
+        let o: old::TimerPacket = from_str(&json).unwrap();
+        assert!(matches!(o.data, old::TimerPacketInner::DeviceSettings { .. }));
+    }
 }
 
 /// Outgoing packets are serialized with serde-json-core on the device; it must produce the
