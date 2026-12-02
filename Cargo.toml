@@ -105,7 +105,8 @@ opt-level = 3
 dotenvy = "0.15.7"
 serde_json = "1.0.154"
 
-# slimmer esp-nvs (sorted vec map instead of btreemap, same on-flash format)
+# slimmer esp-nvs (sorted vec map instead of btreemap, same on-flash format), based on 0.6.2:
+# ~10.7 KB smaller on v4 than upstream 0.6.3, which still uses btreemap
 [patch.crates-io]
 esp-nvs = { git = "https://github.com/filipton/esp-nvs.git", rev = "af9a88793ada2496efb7420f26b96823e3b42842" }
 
