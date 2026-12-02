@@ -2,6 +2,8 @@
 runner    = "espflash flash --monitor --partition-table ./partitions.csv --erase-parts otadata"
 rustflags = [
   "-C", "force-frame-pointers",
+  # getrandom (0.3/0.4) calls the firmware's `__getrandom_v03_custom` (main.rs): the hardware RNG
+  "--cfg", 'getrandom_backend="custom"',
 ]
 
 [build]

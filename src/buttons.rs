@@ -482,7 +482,7 @@ pub async fn add_device(state: &GlobalState) {
     );
     if sign_key == 0 {
         let mut bytes = [0; 4];
-        _ = getrandom::getrandom(&mut bytes);
+        _ = getrandom::fill(&mut bytes);
         sign_key = (u32::from_be_bytes(bytes) >> 1).max(1);
 
         _ = state.nvs.set(&NVS_SIGN_KEY, sign_key).await;

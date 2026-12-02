@@ -18,3 +18,6 @@ The simulator did not reproduce the repeated-detection failure.
 
 Remove this override after validating an upstream release that fixes repeated
 flash-size detection on the device. No upstream report or pull request was made.
+
+Checked 2026-12-02: 0.10.0 is still the latest release, and esp-hal `main` has the
+same `src/hardware.rs` with nothing unreleased in the changelog.
