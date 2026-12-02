@@ -2,7 +2,7 @@
 """The sim device in a browser: display, buttons, cards, stackmat, battery, USB, power key,
 buzzer, Wi-Fi/server/power.
 
-    python3 sim/web.py [--hw v3|v4|v5] [--job N] [--mc <micro-connector>] [--no-server] [--port 8000]
+    python3 sim/web.py [--hw v3|v4|v5] [--job N] [--mc <micro-connector>] [--no-server] [--host 127.0.0.1] [--port 8000]
 
 Builds the sim image, starts esp-emu, the fake stackmat and (unless --no-server) a local
 micro-connector, then serves http://127.0.0.1:8000. Stdlib only: events go out as SSE,
@@ -72,6 +72,7 @@ def main():
     p = argparse.ArgumentParser()
     p.add_argument("--mc", default=monkey.MC, help="micro-connector checkout (default: %(default)s)")
     p.add_argument("--no-server", action="store_true")
+    p.add_argument("--host", default="127.0.0.1", help="0.0.0.0 to reach the page from other devices")
     p.add_argument("--port", type=int, default=8000)
     p.add_argument("--hw", choices=["v3", "v4", "v5"], default="v4")
     p.add_argument("--job", type=int, default=JOB, help="port block, as monkey.py's --job-base")
@@ -164,9 +165,9 @@ def main():
         raise KeyboardInterrupt  # same cleanup as Ctrl-C
 
     signal.signal(signal.SIGTERM, on_term)
-    http = ThreadingHTTPServer(("127.0.0.1", args.port), Handler)
+    http = ThreadingHTTPServer((args.host, args.port), Handler)
     http.daemon_threads = True
-    print(f"device on http://127.0.0.1:{args.port}  (firmware log: {out / 'firmware.log'})")
+    print(f"device on http://{args.host}:{args.port}  (firmware log: {out / 'firmware.log'})")
     try:
         http.serve_forever()
     except KeyboardInterrupt:

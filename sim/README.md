@@ -123,7 +123,8 @@ http://127.0.0.1:8000 shows the OLED (dimmed and dark as the firmware sets it) o
 the 16×2 LCD, and has the four buttons (hold as long as on the device, keys 1–4), cards, the
 stackmat (space = start/stop, r = reset), battery, USB plugged in/out (v4/v5), the buzzer as a light
 (v4/v5), the power key SW1 (v5, key P: hold ¾ s = off, press = on), Wi-Fi off/on, server off/on,
-power cycle, the live state and the log. `--no-server` runs without micro-connector.
+power cycle, the live state and the log. `--no-server` runs without micro-connector. `--host 0.0.0.0`
+serves the page to other devices on the network.
 
 ## Wi-Fi provisioning
 
