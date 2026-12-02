@@ -191,6 +191,7 @@ mod live_header_tests {
             timer_running,
             inspection_running,
             rssi: None,
+            penalty: None,
         }
     }
 
@@ -242,6 +243,7 @@ mod live_header_tests {
             timer_running: false,
             inspection_running: false,
             rssi: None,
+            penalty: None,
         });
         for field in [2..10, 10..18, 18..26] {
             assert_eq!(batch[field], u64::MAX.to_be_bytes());
@@ -287,6 +289,39 @@ mod live_header_tests {
             assert_eq!(&batch[82..86], b"LV\x01\x00");
             assert!(batch[87..].iter().all(|&b| b == 0));
         }
+    }
+
+    #[test]
+    fn penalty_is_written_at_87_with_its_flag() {
+        for (penalty, byte) in [(0i8, 0x00u8), (2, 0x02), (4, 0x04), (16, 0x10), (-1, 0xFF)] {
+            let batch = header_only(&LogsHeader {
+                penalty: Some(penalty),
+                ..header(false, false)
+            });
+            assert_eq!(PENALTY_OFFSET, 87);
+            assert_eq!(batch[87], byte, "penalty {penalty}");
+            assert_eq!(batch[87] as i8, penalty);
+            assert_eq!(batch[85], FLAG_PENALTY, "penalty {penalty}");
+            // the block the connector checks is unchanged, so older connectors still accept it
+            assert_eq!(&batch[82..85], b"LV\x01");
+            assert!(batch[88..].iter().all(|&b| b == 0));
+        }
+    }
+
+    #[test]
+    fn no_penalty_picked_leaves_the_flag_clear() {
+        let batch = header_only(&header(true, false));
+        assert_eq!(batch[85] & FLAG_PENALTY, 0);
+        assert_eq!(batch[87], 0);
+    }
+
+    #[test]
+    fn penalty_flag_keeps_the_running_flags() {
+        let batch = header_only(&LogsHeader {
+            penalty: Some(2),
+            ..header(false, true)
+        });
+        assert_eq!(batch[85], FLAG_INSPECTION_RUNNING | FLAG_PENALTY);
     }
 
     #[test]

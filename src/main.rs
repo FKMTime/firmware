@@ -482,12 +482,20 @@ fn live_header(s: &state::Solve, current_time: Option<u64>) -> utils::logger::Lo
         timer_running: s.timer_running(),
         inspection_running: s.inspection_running(),
         rssi: Some(WIFI_RSSI.load(portable_atomic::Ordering::Relaxed)).filter(|&r| r < 0),
+        penalty: s.penalty,
     }
+}
+
+/// What sends a batch right away when it changes: the running flags, the competitor and the
+/// penalty the judge picked.
+fn send_key(header: &utils::logger::LogsHeader) -> (u8, Option<u64>, Option<i8>) {
+    (header.flags(), header.competitor, header.penalty)
 }
 
 /// Sends the live state and the logs since the last batch: every second while a solve is
 /// active or log lines wait, every 5 s otherwise, and right away (at most every 100 ms) when
-/// the solve timer or inspection starts or stops or the competitor changes (`utils::live_send`).
+/// the solve timer or inspection starts or stops, the competitor changes or the judge picks a
+/// penalty (`utils::live_send`).
 #[embassy_executor::task]
 async fn logger_task(global_state: GlobalState) {
     use embassy_futures::select::{Either, select};
@@ -499,20 +507,21 @@ async fn logger_task(global_state: GlobalState) {
     let mut heap_start = Instant::now();
     let mut next_tick = Instant::now() + interval;
     let mut last_send = Instant::MIN;
-    // running flags and competitor of the last batch handed to the ws
-    let mut sent_key = (0, None);
+    // running flags, competitor and penalty of the last batch handed to the ws
+    let mut sent_key = (0, None, None);
     // failed sends since the last one that went out; a change is retried only so often
     // (the previous batch can be held while the ws is down), then waits for the interval
     let mut failed: u8 = 0;
 
-    // (active, (flags, competitor)) of the attempt now
+    // (active, (flags, competitor, penalty)) of the attempt now: a penalty the judge picks
+    // goes out right away, like the timer stopping
     let live = || {
         let current_time = global_state.timer.try_get();
         global_state.solve.read(|s| {
             let header = live_header(s, current_time);
             let active =
                 header.competitor.is_some() || header.timer_running || header.inspection_running;
-            (active, (header.flags(), header.competitor))
+            (active, send_key(&header))
         })
     };
 
@@ -548,7 +557,7 @@ async fn logger_task(global_state: GlobalState) {
         let current_time = global_state.timer.try_get();
         let (logs, key) = global_state.solve.read(|s| {
             let header = live_header(s, current_time);
-            let key = (header.flags(), header.competitor);
+            let key = send_key(&header);
             (utils::logger::take_ready(&header), key)
         });
 
