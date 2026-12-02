@@ -15,6 +15,7 @@
 [500, "card", 69420],
 [10, "expect_db", 69420, [{"status": "standard"}, {"status": "standard"}]],
 [10, "btn", 3, 3400],
+[300, "btn", 3, 150],
 [10, "expect", "comp", -1],
 [10, "expect", "time", -1],
 [10, "expect", "held", 0],

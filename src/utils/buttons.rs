@@ -68,6 +68,8 @@ impl ButtonInputs {
         #[cfg(feature = "v3")]
         for i in 0..4 {
             self.reg.set_value(0b1000_0000 >> i);
+            #[cfg(feature = "sim")]
+            crate::sim::matrix_row_settled(i);
             if self.input.is_high() {
                 mask |= 1 << i;
             }

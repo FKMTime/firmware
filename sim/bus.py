@@ -1,21 +1,21 @@
 #!/usr/bin/env python3
-"""Host side of the sim/patches bus tap: esp-emu's UART0 carries the firmware's GPIO, I2C,
-SPI and ADC traffic (frames `F5 <type> <len u16> <payload>`, see the patches' README); the
-boards here wire the device models of sim/devices.py to it like the real PCBs do.
+"""Host side of the simulator: the board's devices on esp-emu's co-simulation bus
+(`--cosim-tcp`, sim/cosim.py), wired like the real PCBs, around the device models of
+sim/devices.py. The firmware runs its real drivers against them.
 
-  python3 sim/bus.py run --hw v3 --bin target/sim-v3/sim.bin --elf ...   # interactive device
+  python3 sim/bus.py run --hw v3 --bin target/sim-v3/sim.bin --elf ... [esp-emu args]   # device
   python3 sim/bus.py nvs <image.bin> [ws_url]                           # seed Wi-Fi into NVS
 
-Interactive commands: btn <1-4> [ms] | card <uid> | bat <0-100> | screen | lcd|oled raw |
-lcd glitch|drop|reset|cpu <n>|stats | rfid error [n] | i2c nack <addr hex> [n]; anything else
-(state, wifi off|on) goes to the firmware's console.
+Interactive commands: btn <1-4> [ms] | card <uid> | bat <0-100> | usb on|off (v4/v5) |
+sw1 [ms] (v5 power key) | screen | lcd|oled raw | lcd glitch|drop|reset|stats (v3) |
+rfid error [n] | i2c nack <addr hex> [n]; anything else (state, heap, wifi off|on) goes to the
+firmware's console.
 """
 import argparse
 import os
 import shutil
 import signal
 import socket
-import struct
 import subprocess
 import sys
 import tempfile
@@ -23,135 +23,282 @@ import threading
 import time
 from pathlib import Path
 
+import cosim
 from devices import AXP2101, BQ27441, MFRC522, SSD1309, Card, Chain595, HD44780
 
 ROOT = Path(__file__).resolve().parent.parent
-EMU = shutil.which("esp-emu") or str(Path.home() / ".local/bin/esp-emu")
-MARK = 0xF5
-FRAME_TYPES, MAX_FRAME = b"GQISAP", 520  # what the tap sends; its largest is a full G batch
-CARD_IN_FIELD_S = 3.0
+# esp-emu and esp-nvs-partition-tool: on PATH, in ~/.local/bin, or (the tool) an esp-nvs checkout
+TOOL_PATH = os.pathsep.join([os.environ.get("PATH", ""), str(Path.home() / ".local/bin"),
+                             str(Path.home() / "projects/esp-nvs/target/debug")])
+EMU = shutil.which("esp-emu", path=TOOL_PATH) or "esp-emu"
+# On the emulated clock, which lags the host's when the machine is busy: a card in the field and a
+# press last what the firmware should see, and a press of a button still down (sent faster than
+# the emulator runs) starts once it is let go, as a finger's would (a gap over the 30 ms debounce)
+CARD_IN_FIELD_NS = 3_000_000_000
+PRESS_LEAD_NS = 5_000_000  # a v4/v5 press starts this far ahead of the emulated clock, to land on time
+PRESS_GAP_NS = 50_000_000
 NVS_OFFSET, NVS_SIZE = 0x9000, 0x4000  # partitions.csv
-NVS_TOOL = os.environ.get("SIM_NVS_TOOL", str(Path.home() / "projects/esp-nvs/target/debug/esp-nvs-partition-tool"))
+NVS_TOOL = os.environ.get("SIM_NVS_TOOL") or shutil.which("esp-nvs-partition-tool", path=TOOL_PATH) \
+    or "esp-nvs-partition-tool"
+
+# v4/v5: buttons on GPIO0-3 (high while pressed), I2C on SCL 9 / SDA 8, the buzzer on LEDC
+# (GPIO4), the OLED's reset on GPIO7
+V4_SCL, V4_SDA = 9, 8
+I2C_DEVICES = {0x3C: "oled", 0x55: "gauge", 0x28: "rfid"}
+V5_DEVICES = {0x3C: "oled", 0x34: "gauge", 0x28: "rfid"}  # AXP2101 instead of the BQ27441
+BUZZER, OLED_RST = 4, 7
+# v5: the AXP2101's IRQ (open drain, R4 pull-up); a power key press this long turns it on
+PMIC_IRQ = 5
+SW1_ON_NS = 128_000_000  # REG 27H as the firmware sets it
+# v3: 74HC595 chain (data/clock/latch), the button matrix's column, SPI, battery divider
+SR_DATA, SR_CLOCK, SR_LATCH = 10, 21, 1
+MATRIX_IN = 3
+MATRIX_ACK = 7  # unconnected on the PCB: the sim build's handshake for each matrix row
+SPI_SCK, SPI_MISO, SPI_MOSI = 4, 5, 6
+BATTERY_PAD = 2  # ADC1 channel 2
 
 
 # ── boards ──────────────────────────────────────────────────────────────────────────────────
 
 class Board:
-    """Device models + the wiring of one hardware revision. All calls hold `lock`."""
+    """Device models + the wiring of one hardware revision. All calls hold `lock`; `send` puts
+    messages on the bus."""
 
     def __init__(self, hw: str, emit):
         self.hw, self.emit, self.lock = hw, emit, threading.Lock()
-        self.tap = None
-        self.emu_us = 0  # the firmware's clock in its last timed frame (G, Q)
+        self.send = lambda *msgs: None
+        self.now = 0  # emulated ns, as of the last message from the bus
         self.raw, self.last_print, self.printed = False, 0.0, None
-        self.held = {}  # button 1-4 → (start µs, end µs)
+        self.held = {}  # button 1-4 → [(start ns, end ns)] presses on the emulated clock
         self.battery = 100
         self.rfid = MFRC522()
-        self.card_since = 0.0
+        self.card_until = 0  # emulated ns
         self.cards = {}  # uid → Card: what was written to a card stays on it
         self.nack = {}  # i2c address → NACKs left
+        self.driven = {}  # pin → the level last driven on it
         if hw == "v3":
             self.chain, self.lcd, self.levels, self.cs_low = Chain595(2), HD44780(), {}, False
-            # the LCD's clock: emulated µs with back-to-back pin writes (< 50 µs apart: no wait
-            # in between) `cpu`× closer, as fast as a real C3 bit-bangs them
-            self.cpu, self.lcd_t, self.last_t = 1, 0.0, 0
         else:
             self.oled, self.gauge = SSD1309(), AXP2101() if hw == "v5" else BQ27441()
+            self.i2c_devices = V5_DEVICES if hw == "v5" else I2C_DEVICES
+            self.buzzer = None  # (Hz, duty %) while it sounds
+            self.sw1 = None  # v5 power key: [start ns, end ns, press reported]
+            # v5 off: the PMIC off, the chip held in reset (EN low); SW1 then on the host's clock,
+            # [start s, end s] (esp-emu 1.1.0 runs the emulated clock unpaced while EN is low)
+            self.en_low, self.sw1_off = False, None
 
-    def saw_time(self, us: int):
-        self.emu_us = us
+    def claims(self) -> list:
+        if self.hw != "v3":
+            drive = [0, 1, 2, 3] + ([PMIC_IRQ] if self.hw == "v5" else [])
+            return ([cosim.gpio_claim(drive=drive, watch=[OLED_RST], pwm=[BUZZER])]
+                    + [cosim.i2c_claim(a, V4_SCL, V4_SDA) for a in self.i2c_devices]
+                    + ([cosim.en_claim()] if self.hw == "v5" else []))  # the PMIC makes VCC
+        # The SPI controller puts no chip select on a pad (the MFRC522's is a shift register
+        # output), so the emulator routes its transfers by a GPIO chip select's level: the latch
+        # pad, low outside the latch pulse, stands in for it, and the chain's CS output decides.
+        return [cosim.gpio_claim(drive=[MATRIX_IN, MATRIX_ACK], watch=[SR_DATA, SR_CLOCK, SR_LATCH]),
+                cosim.spi_claim(SR_LATCH, SPI_SCK, SPI_MOSI, SPI_MISO),
+                cosim.analog_claim(BATTERY_PAD)]
+
+    def attached(self, pin_levels: int):
+        if self.hw == "v3":
+            self.levels = {p: pin_levels >> p & 1 for p in (SR_DATA, SR_CLOCK, SR_LATCH)}
+            self.drive(MATRIX_IN, False)
+            self.send(cosim.analog_drive(BATTERY_PAD, self.battery_pad_mv()))
+        elif self.hw == "v5":
+            self.irq_line()
+
+    def chip_reset(self, pin_levels: int, t_ns: int):
+        """The MCU reset, the board did not. The emulator dropped what was scheduled, so held
+        buttons are let go; the emulated clock starts again (at `t_ns`)."""
+        if self.hw != "v3":
+            self.send(*(cosim.gpio_drive(0, b - 1, False) for b in self.held))
+            if self.sw1:  # still held: same press on the new timeline
+                self.sw1[:2] = [x - self.now + t_ns for x in self.sw1[:2]]
+        else:
+            self.levels = {p: pin_levels >> p & 1 for p in (SR_DATA, SR_CLOCK, SR_LATCH)}
+            self.lcd.busy_until = 0
+        self.held.clear()
+        self.card_until += t_ns - self.now  # the card stays in the field
 
     def held_mask(self):
-        """Buttons still held as the firmware sees it (v3: by its clock in the last frame;
-        v4/v5: pulses it hasn't reported over)."""
-        if self.hw != "v3":
-            return sum(1 << (b - 1) for b in self.held)
-        return sum(1 << (b - 1) for b, (s, e) in self.held.items() if s <= self.emu_us < e)
+        return sum(1 << (b - 1) for b, presses in self.held.items() if any(self.now < e for _, e in presses))
 
-    def pulse_end(self, pin: int):
-        self.held.pop(pin + 1, None)
+    def press(self, b: int, ms: int):
+        """Button `b` down for `ms` of emulated time (0: let go of a press held open, e.g.
+        `btn 1 600000`). v4/v5: GPIO0..3 high while pressed, scheduled in the emulator."""
+        start = self.now + PRESS_LEAD_NS if self.hw != "v3" else self.now
+        presses = [p for p in self.held.get(b, []) if p[1] > self.now]
+        if ms == 0:
+            presses = [(s, min(e, start)) if s < start else (s, e) for s, e in presses]
+            if self.hw != "v3":
+                self.send(cosim.gpio_drive(start, b - 1, False))
+        else:
+            if presses:
+                start = max(start, presses[-1][1] + PRESS_GAP_NS)
+            end = start + ms * 1_000_000
+            presses.append((start, end))
+            if self.hw != "v3":
+                self.send(cosim.gpio_drive(start, b - 1, True), cosim.gpio_drive(end, b - 1, False))
+        self.held[b] = presses
 
-    def power_on(self):
-        """Power cycle: the peripherals reset with the MCU."""
+    def power_on(self) -> bool:
+        """Power cycle: the peripherals reset with the MCU (v5: as if SW1 turned it off and on).
+        True when that let go of EN (v5 was off), which restarts the chip by itself."""
         self.rfid.soft_reset()
         if self.hw == "v3":
             self.lcd.reset()
             self.chain = Chain595(2)
+            return False
+        self.oled = SSD1309()
+        if self.hw != "v5":
+            return False
+        was_off, self.en_low = self.en_low, False
+        self.gauge.power_on(AXP2101.PWRON_KEY)
+        self.sw1 = self.sw1_off = None
+        self.irq_line()
+        if was_off:
+            self.send(cosim.en_drive(0, True))
+            self.emit("@power on")
+        return was_off
+
+    def power_off(self):
+        """v5: the firmware turned the PMIC off. Every rail goes: the chip is held in reset
+        (EN low) until SW1, the OLED and the MFRC522 lose power."""
+        if self.en_low:
+            return
+        self.en_low = True
+        self.send(cosim.en_drive(0, False))
+        if self.buzzer:
+            self.emit("@buzzer off")
+        self.oled, self.buzzer, self.sw1 = SSD1309(), None, None  # a held key must be pressed again
+        self.sw1_off = None
+        self.rfid.soft_reset()
+        self.emit("@power off")
+        self.emit("power: off (AXP2101 REG 10H); `sw1` turns it on")
+
+    def drive(self, pin: int, level: bool):
+        if self.driven.get(pin) != level:
+            self.driven[pin] = level
+            self.send(cosim.gpio_drive(0, pin, level))  # (a time passed: at once)
+
+    def irq_line(self):
+        """v5: the AXP2101's IRQ low while an enabled IRQ is pending (else R4 pulls it up)."""
+        self.drive(PMIC_IRQ, not self.gauge.irq_low())
+
+    def press_sw1(self, ms: int):
+        """v5's power key, `ms` long (0: let go of a press held open, e.g. `sw1 600000`)."""
+        if self.en_low:
+            t = time.monotonic()
+            if ms:
+                self.sw1_off = [t, t + ms / 1000]
+            elif self.sw1_off:
+                self.sw1_off[1] = min(self.sw1_off[1], t)
+            return self.off_tick()
+        if ms:
+            self.sw1 = [self.now, self.now + ms * 1_000_000, False]
+        elif self.sw1:
+            self.sw1[1] = min(self.sw1[1], self.now)
+        self.advance()
+
+    def off_tick(self):
+        """v5 off: a press of SW1 long enough turns the PMIC on, which lets go of EN."""
+        if not self.sw1_off:
+            return
+        start, end = self.sw1_off
+        now, on_s = time.monotonic(), SW1_ON_NS / 1e9
+        if end - start >= on_s and now >= start + on_s:
+            rest = int((end - now) * 1e9)
+            self.power_on()
+            self.sw1 = [self.now, self.now + rest, True]  # the press that turned it on raises no IRQ
+        elif now >= end:
+            self.sw1_off = None  # too short
 
     # bus traffic
-    def gpio_batch(self, t: int, p: bytes) -> int:
-        """A `G` frame's changes (`p` = its payload, `t` = the first change's µs); returns the
-        last change's µs. v3: GPIO10/21/1 = shift register data/clock/latch."""
-        if self.hw != "v3":
-            return t + sum(p[5::2])
-        chain, levels, cpu = self.chain, self.levels, self.cpu
-        dt = t - self.last_t
-        for i in range(4, len(p) - 1, 2):
-            if i > 4:
-                dt = p[i + 1]
-                t += dt
-            if dt >= 0:  # (the clock restarts when the firmware reboots)
-                self.lcd_t += dt / cpu if dt < 50 else dt
-            pin, high = p[i] & 0x7F, p[i] >> 7
-            if pin == 10:
-                chain.data = high
-            elif high and not levels.get(pin):
-                if pin == 21:
-                    chain.sr = (chain.sr >> 1) | (chain.data << 15)  # Chain595.clock, inlined
-                elif pin == 1:
-                    chain.latch()
-                    self.latched(self.lcd_t)
-            levels[pin] = high
-        self.last_t = t
-        return t
+    def advance(self):
+        """The emulated clock moved (`now`): v5's power key on it."""
+        if self.hw != "v5" or self.sw1 is None or self.en_low:
+            return
+        start, end, reported = self.sw1
+        if not reported and self.now >= start:
+            self.gauge.key(True)
+            self.sw1[2] = True
+        if self.now >= end:
+            self.gauge.key(False)
+            self.sw1 = None
+        self.irq_line()
 
-    def latched(self, t_us):
+    def level(self, pin: int, high: bool, t_ns: int):
+        """A watched pin's edge (v3: the shift register chain; v4/v5: the OLED's reset)."""
+        if self.hw != "v3":
+            if pin == OLED_RST and not high:
+                self.oled.reset()
+            return
+        if pin == SR_DATA:
+            self.chain.data = high
+        elif high and not self.levels.get(pin):
+            if pin == SR_CLOCK:
+                self.chain.clock()
+            elif pin == SR_LATCH:
+                self.chain.latch()
+                self.latched(t_ns)
+        self.levels[pin] = high
+
+    def pwm(self, pin: int, period_ns: int, high_ns: int):
+        """v4/v5: the LEDC waveform on the buzzer pad; it sounds while the pad toggles."""
+        if pin != BUZZER:
+            return
+        beep = (round(1e9 / period_ns), round(100 * high_ns / period_ns)) if 0 < high_ns < period_ns else None
+        if beep != self.buzzer:
+            self.buzzer = beep
+            self.emit(f"@buzzer on freq={beep[0]} duty={beep[1]}" if beep else "@buzzer off")
+
+    def latched(self, t_ns: int):
         # LCD register: ShifterPin bit b = mask 0x80 >> b: CS, backlight, RS, E, DB4..DB7
         out = self.chain.reg(1)
         db = (out & 1) << 3 | (out >> 1 & 1) << 2 | (out >> 2 & 1) << 1 | (out >> 3 & 1)
-        self.lcd.pins(bool(out & 0x20), bool(out & 0x10), db, t_us)
+        self.lcd.pins(bool(out & 0x20), bool(out & 0x10), db, t_ns / 1000)
         cs_low = not out & 0x80
         if cs_low and not self.cs_low:
             self.rfid.spi_select()
         self.cs_low = cs_low
-
-    def inputs(self, now_us: int) -> int:
-        """Input levels for a `Q` query (v3: the button matrix behind GPIO3)."""
-        if self.hw != "v3":
-            return 0
+        # button matrix: the row register selects one button (0x80 = button 1), GPIO3 reads it;
+        # the row's parity on GPIO7 then tells the sim build GPIO3 is this row's
         rows = self.chain.reg(0)
-        pressed = any(rows & (0x80 >> (b - 1)) for b, (s, e) in self.held.items() if s <= now_us < e)
-        return int(pressed) << 3
+        if rows in (0x80, 0x40, 0x20, 0x10):
+            b = 9 - rows.bit_length()
+            self.drive(MATRIX_IN, any(s <= t_ns < e for s, e in self.held.get(b, ())))
+            self.drive(MATRIX_ACK, bool((b - 1) & 1))
 
-    def i2c(self, addr: int, ops: list):
-        """ops: [("W", bytes) | ("R", n)] → (status, read bytes)."""
+    def i2c(self, addr: int, write: bytes, read_len: int):
+        """One transaction → (ack, read bytes)."""
+        dev = self.i2c_devices.get(addr) if self.hw != "v3" else None
         if self.nack.get(addr):
             self.nack[addr] -= 1
-            return 1, b""
-        gauge = 0x34 if self.hw == "v5" else 0x55  # AXP2101 / BQ27441
-        dev = {0x3C: "oled", gauge: "gauge", 0x28: "rfid"}.get(addr) if self.hw != "v3" else None
+            dev = None
         if dev is None:
-            return 1, b""
-        out, pending = bytearray(), bytearray()
-        for kind, x in ops + [("end", None)]:
-            if kind != "W" and pending:
-                {"oled": self.oled.write, "gauge": self.gauge.write, "rfid": self.rfid.i2c_write}[dev](bytes(pending))
-                pending.clear()
-            if kind == "W":
-                pending += x
-            elif kind == "R":
-                out += self.gauge.read(x) if dev == "gauge" else self.rfid.i2c_read(x) if dev == "rfid" else bytes(x)
-        return 0, bytes(out)
+            return False, b""
+        if write:
+            {"oled": self.oled.write, "gauge": self.gauge.write, "rfid": self.rfid.i2c_write}[dev](write)
+        if dev == "gauge":
+            data = self.gauge.read(read_len)
+            if self.hw == "v5":
+                if self.gauge.off:
+                    self.power_off()
+                else:
+                    self.irq_line()  # a write may have cleared what was pending
+            return True, data
+        return True, self.rfid.i2c_read(read_len) if dev == "rfid" else bytes(read_len)
 
-    def spi(self, mosi: bytes) -> bytes:
+    def spi(self, tx: bytes, rx_len: int) -> bytes:
+        mosi = tx.ljust(rx_len, b"\0")
         if self.hw == "v3" and self.cs_low:
             return self.rfid.spi(mosi)
         return bytes(len(mosi))
 
-    def adc(self, channel: int) -> int:
-        """v3 battery divider on ADC1 channel 2, as the firmware's calibration reads it."""
-        if self.hw != "v3" or channel != 2:
-            return 0
+    def battery_pad_mv(self) -> int:
+        """v3: the battery divider's voltage at the ADC pad, for the firmware to read the
+        battery's (utils::battery::adc_to_mv inverted)."""
         curve = [(3350, 0), (3400, 13), (3450, 19), (3500, 25), (3550, 31), (3600, 38),
                  (3700, 50), (3800, 63), (3900, 75), (4000, 88), (4100, 100)]
         mv = curve[-1][0]
@@ -159,7 +306,10 @@ class Board:
             if self.battery <= p2:
                 mv = v1 + (self.battery - p1) * (v2 - v1) / (p2 - p1)
                 break
-        return int((mv + 3 - 66.6103) / 1.69874) + 1  # inverse of utils::battery::adc_to_mv
+        read = (mv - 66.6103) / 1.69874
+        # esp-emu's conversion with the chip's calibration reads 0.9524 mV + 76 (measured); 1 mV
+        # more, as the firmware truncates the percent
+        return round((read - 76) / 0.9524) + 1
 
     # host commands
     def command(self, line: str) -> bool:
@@ -167,26 +317,30 @@ class Board:
         if not w:
             return False
         num = lambda i, d=None: int(w[i], 0) if len(w) > i and w[i].lstrip("-").isdigit() else d
-        if w[0] == "btn" and num(1) in (1, 2, 3, 4):
-            b, ms = num(1), num(2, 150)
-            if self.hw != "v3":  # GPIO0..3 high while pressed, timed by the tap
-                if ms:
-                    self.held[b] = None
-                else:
-                    self.held.pop(b, None)
-                if self.tap:
-                    self.tap.send(b"g", struct.pack("<BBI", b - 1, 1 if ms else 0, ms * 1000))
-            else:  # from the firmware's clock as of its last frame (one every ~1 ms on v3)
-                self.held[b] = (self.emu_us, self.emu_us + ms * 1000)
+        if w[0] == "btn" and num(1) in (1, 2, 3, 4) and num(2, 150) >= 0:
+            self.press(num(1), num(2, 150))
+        elif w[0] == "sw1" and self.hw == "v5" and num(1, 150) >= 0:
+            self.press_sw1(num(1, 150))
         elif w[0] == "card" and num(1) is not None:
             uid = num(1) & ((1 << 56) - 1)
             self.rfid.card = self.cards.setdefault(uid, Card(uid))
             self.rfid.card.state = "idle"
-            self.card_since = time.monotonic()
+            self.card_until = self.now + CARD_IN_FIELD_NS
         elif w[0] == "bat" and num(1) is not None and 0 <= num(1) <= 100:
             self.battery = num(1)
-            if self.hw != "v3":
+            if self.hw == "v5":
+                self.gauge.set_percent(num(1))
+                self.irq_line()
+            elif self.hw == "v4":
                 self.gauge.percent = num(1)
+            else:
+                self.send(cosim.analog_drive(BATTERY_PAD, self.battery_pad_mv()))
+        elif w[0] == "usb" and self.hw != "v3" and w[1:2] in (["on"], ["off"]):
+            if self.hw == "v5":
+                self.gauge.set_usb(w[1] == "on")
+                self.irq_line()
+            else:
+                self.gauge.usb = w[1] == "on"
         elif w[0] == "screen":
             self.print_display(force=True)
         elif w[0] in ("oled", "lcd") and w[1:2] == ["raw"]:
@@ -199,19 +353,12 @@ class Board:
                 self.lcd.skip_transfers = 1  # one write lost
             elif w[1] == "reset":
                 self.lcd.reset()  # module brownout while the MCU runs on
-            elif w[1] == "cpu" and num(2):
-                self.cpu = num(2)
             elif w[1] == "stats":
                 self.emit(f"lcd: {self.lcd.busy_drops} writes ignored while busy (last: {self.lcd.last_drop} "
                           f"= (RS, byte, us early)), least slack {self.lcd.min_slack} us (since the last stats)")
                 self.lcd.busy_drops, self.lcd.last_drop, self.lcd.min_slack = 0, None, None
             else:
                 return False
-        elif w[0] == "tap" and w[1:2] == ["stats"] and self.tap:
-            r = sorted(self.tap.rtt) or [0]
-            self.emit(f"tap: {self.tap.stats['frames']} frames, {self.tap.stats['gpio']} pin changes "
-                      f"({self.tap.gap_sum / max(1, self.tap.gaps):.2f} us apart in a batch); query round trip "
-                      f"median {r[len(r) // 2]} us, p90 {r[len(r) * 9 // 10]} us, max {r[-1]} us ({len(r)} samples)")
         elif w[0] == "rfid" and w[1:2] == ["error"]:
             self.rfid.rf_errors = num(2, 1)
         elif w[0] == "i2c" and w[1:2] == ["nack"] and len(w) > 2:
@@ -222,15 +369,17 @@ class Board:
 
     # display
     def tick(self):
-        if self.rfid.card and time.monotonic() - self.card_since > CARD_IN_FIELD_S:
+        if self.rfid.card and self.now >= self.card_until:
             self.rfid.card = None
+        if self.hw == "v5" and self.en_low:
+            self.off_tick()
         self.print_display()
 
     def frame(self):
         if self.hw == "v3":
             bl = bool(self.chain.reg(1) & 0x40)
             return (tuple(bytes(r) for r in self.lcd.visible()), self.lcd.cursor_pos(), bl)
-        return bytes(self.oled.gram)
+        return bytes(self.oled.gram), self.oled.on, self.oled.contrast
 
     def print_display(self, force=False):
         now = time.monotonic()
@@ -241,9 +390,12 @@ class Board:
             return
         self.printed, self.last_print = f, now
         if self.hw != "v3":
+            gram, on, contrast = f
             if self.raw:
-                return self.emit("@oled " + f.hex())
-            self.emit("┌" + "─" * 128 + "┐")
+                return self.emit(f"@oled {gram.hex()} on={int(on)} contrast={contrast}")
+            if not on:
+                return self.emit("OLED: display off")
+            self.emit("┌" + "─" * 128 + "┐" + (f" (contrast {contrast:#04x})" if contrast < 0x40 else ""))
             for row in range(32):
                 self.emit("│" + "".join(" ▀▄█"[self.oled.pixel(x, 2 * row) | self.oled.pixel(x, 2 * row + 1) << 1]
                                          for x in range(128)) + "│")
@@ -259,152 +411,81 @@ class Board:
         self.emit("└" + "─" * 16 + "┘")
 
 
-# ── the tap connection ──────────────────────────────────────────────────────────────────────
+# ── the co-simulation connection ────────────────────────────────────────────────────────────
 
-class Tap:
-    """Talks to the firmware over esp-emu's UART0 socket; non-frame bytes (ROM text) are
-    passed on as lines."""
+class Bus:
+    """The board as one consumer on esp-emu's co-simulation bus: registers its claims, follows
+    the emulated clock and the pins it watches, and answers its bus requests."""
 
-    def __init__(self, port: int, board: Board, on_text):
-        self.port, self.board, self.on_text = port, board, on_text
-        self.sock, self.alive, self.wlock = None, True, threading.Lock()
-        self.pending = []  # frames sent before the connection is up
-        self.stats = {"frames": 0, "gpio": 0}
-        # emulated µs: a Q query until the firmware's next pin write (= the reply's round trip
-        # plus a few instructions), and the spacing of pin writes inside a batch
-        self.rtt, self.last_q, self.gap_sum, self.gaps = [], None, 0, 0
-        board.tap = self
-        threading.Thread(target=self.run, daemon=True).start()
+    def __init__(self, port: int, board: Board, alive):
+        self.board, self.link, self.wlock, self.pending = board, None, threading.Lock(), []
+        board.send = self.send
+        threading.Thread(target=self.run, args=(port, alive), daemon=True).start()
 
-    def send(self, ty: bytes, payload: bytes = b""):
-        data = bytes([MARK]) + ty + struct.pack("<H", len(payload)) + payload
+    def send(self, *msgs: bytes):
         with self.wlock:
-            if self.sock is None:
-                self.pending.append(data)
-                return
-            try:
-                self.sock.sendall(data)
-            except OSError:
-                pass
+            if self.link is None:
+                self.pending += msgs  # until the emulator has taken the board
+            else:
+                self.link.send(*msgs)
 
-    def run(self):
-        while self.alive and self.sock is None:
-            try:
-                sock = socket.create_connection(("127.0.0.1", self.port), timeout=1)
-            except OSError:
-                time.sleep(0.05)
-                continue
-            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-            sock.settimeout(None)
-            with self.wlock:
-                self.sock = sock
-                for data in self.pending:
-                    sock.sendall(data)
-                self.pending = []
-        buf, text = bytearray(), bytearray()
-        t_hi, t_last = 0, 0
-        while self.alive:
-            try:
-                chunk = self.sock.recv(65536)
-            except OSError:
-                break
-            if not chunk:
-                break
-            buf += chunk
-            while buf:
-                if buf[0] != MARK:
-                    i = buf.find(MARK)
-                    i = len(buf) if i < 0 else i
-                    text += buf[:i]
-                    del buf[:i]
-                    while b"\n" in text:
-                        line, _, rest = text.partition(b"\n")
-                        self.on_text(line.decode(errors="replace").rstrip("\r"))
-                        text = bytearray(rest)
-                    continue
-                if len(buf) < 4:
-                    break
-                n = struct.unpack_from("<H", buf, 2)[0]
-                if buf[1] not in FRAME_TYPES or n > MAX_FRAME:
-                    # not a frame (a reset cut the last one short): resync on the next marker
-                    text.append(buf.pop(0))
-                    continue
-                if len(buf) < 4 + n:
-                    break
-                ty, payload = buf[1], bytes(buf[4:4 + n])
-                del buf[:4 + n]
-                self.stats["frames"] += 1
-
-                def unwrap(t32):  # µs counter (u32) → 64-bit
-                    nonlocal t_hi, t_last
-                    if t32 < t_last and t_last - t32 > 1 << 31:
-                        t_hi += 1 << 32
-                    t_last = t32
-                    return t_hi + t32
-
-                seq = b""
-                if ty in b"QISA" and payload:  # requests start with their sequence byte
-                    seq, payload = payload[:1], payload[1:]
-                with self.board.lock:
-                    reply = self.frame(ty, payload, unwrap)
-                if reply is not None:
-                    self.send(b"r", seq + reply)
-
-    def frame(self, ty, p, unwrap):
+    def run(self, port: int, alive):
+        try:
+            link = cosim.Link(port, alive)
+        except OSError:
+            return  # the emulator is gone
         b = self.board
-        if ty == ord("G"):
-            t = unwrap(struct.unpack_from("<I", p)[0])
-            if self.last_q is not None:
-                self.rtt = (self.rtt + [t - self.last_q])[-2000:]
-                self.last_q = None
-            self.gap_sum += sum(p[i + 1] for i in range(6, len(p) - 1, 2))
-            self.gaps += max(0, (len(p) - 6) // 2)
-            t = b.gpio_batch(t, p)
-            self.stats["gpio"] += (len(p) - 4) // 2
-            b.saw_time(t)
-        elif ty == ord("Q"):
-            now = unwrap(struct.unpack_from("<I", p)[0])
-            self.last_q = now
-            b.saw_time(now)
-            return b"\x00" + struct.pack("<I", b.inputs(now))
-        elif ty == ord("I"):
-            addr, i, ops = p[0], 1, []
-            while i + 3 <= len(p):
-                kind, n = chr(p[i]), struct.unpack_from("<H", p, i + 1)[0]
-                i += 3
-                if kind == "W":
-                    ops.append(("W", p[i:i + n]))
-                    i += n
-                else:
-                    ops.append(("R", n))
-            status, data = b.i2c(addr, ops)
-            return bytes([status]) + data if any(k == "R" for k, _ in ops) else None
-        elif ty == ord("S"):
-            miso = b.spi(p[1:])
-            return b"\x00" + miso if p[0] else None
-        elif ty == ord("A"):
-            return b"\x00" + struct.pack("<H", b.adc(p[0]))
-        elif ty == ord("P"):
-            b.pulse_end(p[0])
-        return None
+        link.send(cosim.register(f"fkm-{b.hw}", b.claims()))
+        while (frame := link.recv()) is not None:
+            _, t, m = frame
+            with b.lock:
+                if 9 in m:  # ChipReset: a new timeline from `t`
+                    b.chip_reset(cosim.decode(m[9]).get(1, 0), t)
+                b.now = t
+                b.advance()
+                if 3 in m:  # GpioLevel
+                    lv = cosim.decode(m[3])
+                    b.level(lv.get(1, 0), bool(lv.get(2, 0)), t)
+                elif 7 in m:  # BusRequest
+                    self.request(cosim.decode(m[7]))
+                elif 12 in m:  # PwmState
+                    pwm = cosim.decode(m[12])
+                    b.pwm(pwm.get(1, 0), pwm.get(2, 0), pwm.get(3, 0))
+                elif 5 in m:  # RegisterAck
+                    ack = cosim.decode(m[5])
+                    if not ack.get(5):
+                        b.emit(f"bus: the emulator refused the board: {ack.get(6, b'').decode()}")
+                        return
+                    with self.wlock:
+                        self.link = link
+                        link.send(*self.pending)
+                        self.pending = []
+                    b.attached(ack.get(7, 0))
 
-    def stop(self):
-        self.alive = False
-        if self.sock:
-            try:
-                self.sock.shutdown(socket.SHUT_RDWR)
-            except OSError:
-                pass
+    def request(self, r: dict):
+        cid = r.get(1, 0)
+        if 2 in r:  # I2cTransaction: always answered, a write too
+            t = cosim.decode(r[2])
+            ack, data = self.board.i2c(t.get(2, 0), t.get(3, b""), t.get(4, 0))
+            self.send(cosim.bus_reply(cid, data, i2c=True, ack=ack))
+        elif 3 in r:  # SpiTransfer: a write has completed already and takes no answer
+            t = cosim.decode(r[3])
+            rx_len = t.get(4, 0)
+            miso = self.board.spi(t.get(3, b""), rx_len)
+            if rx_len:
+                self.send(cosim.bus_reply(cid, miso[:rx_len], i2c=False))
 
 
-# ── esp-emu with the tap ────────────────────────────────────────────────────────────────────
+# ── esp-emu with the board ──────────────────────────────────────────────────────────────────
 
 class Emu:
-    """esp-emu running a sim image with the bus tap on a UART0 socket (`ports["tap"]`), which
-    also carries the firmware's log text and console input. `send` takes device commands
-    (card, btn, …) itself and passes the rest (state, wifi) to the firmware console."""
+    """esp-emu running a sim image with its board on the co-simulation bus (`ports["cosim"]`).
+    The firmware's console is the USB-Serial/JTAG on esp-emu's stdin/stdout; the emulator's
+    own log goes to `<log>.emu.log`. `send` takes device commands (card, btn, …) itself and
+    passes the rest (state, wifi) to the console."""
 
-    def __init__(self, bin_: Path, elf: Path, ports: dict, log: Path, efuse: Path = None, hw: str = "v4"):
+    def __init__(self, bin_: Path, elf: Path, ports: dict, log: Path, efuse: Path = None, hw: str = "v4",
+                 emu_args=()):
         self.log = open(log, "w", buffering=1)
         self.lines, self.lock = [], threading.Lock()
         self.lcd_bad_since, self.lcd_sampled = None, 0.0
@@ -417,13 +498,15 @@ class Emu:
             [EMU, "--chip", "esp32c3", "--firmware", str(bin_), "--elf", str(elf),
              "--net", f"user,hostfwd=tcp:127.0.0.1:{ports['http']}-:80",
              "--uart1-tcp", f"127.0.0.1:{ports['uart1']}",
-             "--uart-tcp", f"127.0.0.1:{ports['tap']}",
-             "--console", "usb-jtag",  # keeps esp-println on UART0 (no USB host seen)
-             "--control-tcp", f"127.0.0.1:{ports['control']}", *extra],
-            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, bufsize=0)
+             "--cosim-tcp", f"127.0.0.1:{ports['cosim']}",
+             "--console", "usb-jtag",
+             "--control-tcp", f"127.0.0.1:{ports['control']}",
+             "--no-panic-intercept",  # the firmware's own panic handler: backtrace saved, reboot
+             "--log-file", str(log.with_suffix(".emu.log")), *extra, *emu_args],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0)
         self.control = ports["control"]
         self.board = Board(hw, self.add)
-        self.tap = Tap(ports["tap"], self.board, lambda l: self.add(l))
+        self.bus = Bus(ports["cosim"], self.board, lambda: self.proc.poll() is None)
         threading.Thread(target=self.read, daemon=True).start()
         threading.Thread(target=self.ticker, daemon=True).start()
 
@@ -431,25 +514,24 @@ class Emu:
         now = time.monotonic()
         if line.startswith("@state "):
             line = self.annotate(line)
-        elif "INFO - Hardware Rev:" in line:  # booted: no press survives a reset
-            with self.board.lock:
-                self.board.held.clear()
         self.log.write(f"{now:.3f} {line}\n")
         with self.lock:
             self.lines.append((now, line))
 
     def annotate(self, line: str) -> str:
-        """Adds what only the host knows: held buttons, and on v3 how long (ms) the LCD has
-        shown something else than the firmware wrote (`lcdtext`)."""
+        """Adds what only the host knows: held buttons, v4/v5 USB plugged in, and on v3 how long
+        (emulated ms) the LCD has shown something else than the firmware wrote (`lcdtext`)."""
         kv = dict(x.split("=", 1) for x in line[7:].split() if "=" in x)
         with self.board.lock:
             line += f" held={self.board.held_mask()}"
+            if self.board.hw != "v3":
+                line += f" usb={int(self.board.gauge.usb)}"
             if "lcdtext" in kv and self.board.hw == "v3":
                 shown = b"".join(bytes(r) for r in self.board.lcd.visible()).hex()
-                now = time.monotonic()
+                now = int(kv.get("up", 0)) / 1000  # the firmware's clock: emulated s
                 if shown == kv["lcdtext"]:
                     self.lcd_bad_since = None
-                elif self.lcd_bad_since is None or now - self.lcd_sampled > 3.0:
+                elif self.lcd_bad_since is None or not 0 <= now - self.lcd_sampled <= 3.0:
                     # only back-to-back samples tell it stayed wrong (scrolling rewrites briefly)
                     self.lcd_bad_since = now
                 self.lcd_sampled = now
@@ -477,7 +559,10 @@ class Emu:
         with self.board.lock:
             if self.board.command(line):
                 return
-        self.tap.send(b"c", (line + "\n").encode())  # firmware console (state, wifi)
+        try:
+            self.proc.stdin.write((line + "\n").encode())  # firmware console (state, wifi)
+        except OSError:
+            pass  # the emulator is gone
 
     def since(self, t0: float) -> list:
         with self.lock:
@@ -490,8 +575,9 @@ class Emu:
 
     def power_cycle(self):
         with self.board.lock:
-            self.board.power_on()
-        self.control_cmd("reset")
+            restarted = self.board.power_on()
+        if not restarted:
+            self.control_cmd("reset")
 
     def reseed(self, nvs_bin: Path):
         """Writes the seeded NVS partition back (after `Reset settings`) and reboots."""
@@ -499,7 +585,6 @@ class Emu:
         self.power_cycle()
 
     def stop(self):
-        self.tap.stop()
         self.proc.send_signal(signal.SIGINT)
         try:
             self.proc.wait(5)
@@ -540,17 +625,19 @@ def main():
     r.add_argument("--http", type=int, default=18080)
     r.add_argument("--uart1", type=int, default=5556)
     r.add_argument("--control", type=int, default=5557)
-    r.add_argument("--tap", type=int, default=5558)
+    r.add_argument("--cosim", type=int, default=5558)
     n = sub.add_parser("nvs")
     n.add_argument("image")
     n.add_argument("ws_url", nargs="?", default="")
-    a = p.parse_args()
+    a, emu_args = p.parse_known_args()  # run: the rest goes to esp-emu (e.g. --timeout 60s)
+    if emu_args and a.cmd != "run":
+        p.error(f"unrecognized arguments: {' '.join(emu_args)}")
     if a.cmd == "nvs":
         seed_image(Path(a.image), a.ws_url)
         return
     log = ROOT / "target" / f"sim-{a.hw}.log"
-    emu = Emu(Path(a.bin), Path(a.elf), dict(http=a.http, uart1=a.uart1, control=a.control, tap=a.tap),
-              log, hw=a.hw)
+    emu = Emu(Path(a.bin), Path(a.elf), dict(http=a.http, uart1=a.uart1, control=a.control, cosim=a.cosim),
+              log, hw=a.hw, emu_args=emu_args)
     seen = 0
 
     def echo():

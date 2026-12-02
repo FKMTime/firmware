@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""The sim device in a browser: display, buttons, cards, stackmat, battery, Wi-Fi/server/power.
+"""The sim device in a browser: display, buttons, cards, stackmat, battery, USB, power key,
+buzzer, Wi-Fi/server/power.
 
-    python3 sim/web.py [--hw v3|v4|v5] [--job N] [--mc ~/projects/micro-connector] [--no-server] [--port 8000]
+    python3 sim/web.py [--hw v3|v4|v5] [--job N] [--mc <micro-connector>] [--no-server] [--host 127.0.0.1] [--port 8000]
 
 Builds the sim image, starts esp-emu, the fake stackmat and (unless --no-server) a local
 micro-connector, then serves http://127.0.0.1:8000. Stdlib only: events go out as SSE,
@@ -25,29 +26,38 @@ ANSI = re.compile(r"\x1b\[[0-9;]*m")
 class Hub:
     """Collects events for the page: display frames, log lines, state."""
 
+    LATEST = ("oled", "lcd", "power", "buzzer")  # replayed to a page that (re)connects
+
     def __init__(self):
         self.events, self.cond = [], threading.Condition()
-        self.frame = None
+        self.latest = {}
 
     def push(self, kind: str, data):
         with self.cond:
             self.events.append((kind, data))
-            if kind in ("oled", "lcd"):
-                self.frame = (kind, data)
+            if kind in self.LATEST:
+                self.latest[kind] = data
             self.cond.notify_all()
 
     def watch(self, emu: monkey.Emu):
-        """Turns emulator output into events (OLED frames as `@oled <hex>`, page-major like the
-        SSD1309 GRAM: byte = 8 vertical pixels; LCD frames as `@lcd <32 char codes> bl= cur= cg=`)."""
+        """Turns emulator output into events: OLED frames as `@oled <hex> on= contrast=`
+        (page-major like the SSD1309 GRAM: byte = 8 vertical pixels), LCD frames as
+        `@lcd <32 char codes> bl= cur= cg=`, `@buzzer on freq= duty=|off`, `@power on|off`."""
         seen = 0
+        kv = lambda words: dict(x.split("=", 1) for x in words if "=" in x)
         while True:
             with emu.lock:
                 new = [l for _, l in emu.lines[seen:]]
                 seen += len(new)
             for line in new:
                 if line.startswith("@oled "):
-                    if len(line) == 6 + 2048:
-                        self.push("oled", line[6:])
+                    gram, *rest = line[6:].split()
+                    if len(gram) == 2048:
+                        self.push("oled", dict(gram=gram, **kv(rest)))
+                elif line.startswith("@buzzer "):
+                    self.push("buzzer", kv(line.split()[2:]) if " on " in line else None)
+                elif line.startswith("@power "):
+                    self.push("power", line.split()[1])
                 elif line.startswith("@lcd "):
                     hexcodes, *kv = line[5:].split()
                     self.push("lcd", dict(codes=hexcodes, **dict(x.split("=", 1) for x in kv if "=" in x)))
@@ -60,8 +70,9 @@ class Hub:
 
 def main():
     p = argparse.ArgumentParser()
-    p.add_argument("--mc", default="~/projects/micro-connector")
+    p.add_argument("--mc", default=monkey.MC, help="micro-connector checkout (default: %(default)s)")
     p.add_argument("--no-server", action="store_true")
+    p.add_argument("--host", default="127.0.0.1", help="0.0.0.0 to reach the page from other devices")
     p.add_argument("--port", type=int, default=8000)
     p.add_argument("--hw", choices=["v3", "v4", "v5"], default="v4")
     p.add_argument("--job", type=int, default=JOB, help="port block, as monkey.py's --job-base")
@@ -78,7 +89,7 @@ def main():
         server = monkey.Server(Path(args.mc).expanduser(), srv_port, out)
         server.start()
     base = 20000 + args.job * 10
-    ports = dict(http=base, uart1=base + 1, control=base + 2, tap=base + 3)
+    ports = dict(http=base, uart1=base + 1, control=base + 2, cosim=base + 3)
     stackmat = monkey.Stackmat(ports["uart1"])
     emu = monkey.Emu(bin_, elf, ports, out / "firmware.log", hw=args.hw)
     hub = Hub()
@@ -122,7 +133,7 @@ def main():
                 self.end_headers()
                 with hub.cond:
                     cursor = len(hub.events)
-                    first = [("hw", args.hw)] + ([hub.frame] if hub.frame else [])
+                    first = [("hw", args.hw)] + list(hub.latest.items())
                     # recent log so a reload isn't empty
                     first += [e for e in hub.events[-300:] if e[0] == "log"]
                 try:
@@ -154,9 +165,9 @@ def main():
         raise KeyboardInterrupt  # same cleanup as Ctrl-C
 
     signal.signal(signal.SIGTERM, on_term)
-    http = ThreadingHTTPServer(("127.0.0.1", args.port), Handler)
+    http = ThreadingHTTPServer((args.host, args.port), Handler)
     http.daemon_threads = True
-    print(f"device on http://127.0.0.1:{args.port}  (firmware log: {out / 'firmware.log'})")
+    print(f"device on http://{args.host}:{args.port}  (firmware log: {out / 'firmware.log'})")
     try:
         http.serve_forever()
     except KeyboardInterrupt:

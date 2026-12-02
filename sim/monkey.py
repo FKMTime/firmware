@@ -7,8 +7,9 @@ reboots, hangs or softlocks, and never sends inconsistent solves to the server.
   python3 sim/monkey.py --replay-file sim/out/7/actions.json --shrink
   python3 sim/monkey.py --hw v3 --seeds 1-6                   # v3 hardware (character LCD)
 
-Needs: esp-emu on PATH (or ~/.local/bin), a built micro-connector (--mc, default
-~/projects/micro-connector), the sim patches (see sim/README.md). Failures go to sim/out/<seed>/.
+Needs: esp-emu on PATH (or ~/.local/bin), a built micro-connector with the fake FKMTime (--mc,
+default SIM_MC, else a micro-connector checkout beside this one, else ~/projects/micro-connector),
+the sim patches (see sim/README.md). Failures go to sim/out/<seed>/.
 """
 import argparse
 import json
@@ -24,10 +25,12 @@ import threading
 import time
 from pathlib import Path
 
-from bus import Emu  # esp-emu + the bus tap and device models
+from bus import Emu  # esp-emu with the board's device models
 
 ROOT = Path(__file__).resolve().parent.parent
 OUT = ROOT / "sim" / "out"
+_SIBLING_MC = ROOT.parent / "micro-connector"
+MC = os.environ.get("SIM_MC") or (str(_SIBLING_MC) if _SIBLING_MC.is_dir() else "~/projects/micro-connector")
 
 COMPETITOR, JUDGE, MULTI = 69420, 3004425529, 1264825046  # micro-connector tests.json cards
 KNOWN_CARDS = {COMPETITOR, JUDGE, MULTI}
@@ -46,7 +49,8 @@ IDLE = dict(scene="WaitingForCompetitor", comp="-1", time="-1", menu="None", cfg
 
 def generate(seed: int, count: int, hw: str = "v4") -> list:
     """Weighted random actions, biased towards abuse. Each action: [delay_ms, kind, *args].
-    v3 adds LCD faults (lost E edge, lost write, module brownout) the display must heal from."""
+    v3 adds LCD faults (lost E edge, lost write, module brownout) the display must heal from,
+    v4/v5 the charger plugged in and out, v5 the power key (taps, and holds that power it off)."""
     r = random.Random(seed)
     acts = []
 
@@ -60,6 +64,10 @@ def generate(seed: int, count: int, hw: str = "v4") -> list:
     }
     if hw == "v3":
         weights["lcd"] = 2
+    else:
+        weights["usb"] = 1
+    if hw == "v5":
+        weights["sw1"] = 2
     kinds, w = zip(*weights.items())
     while len(acts) < count:
         kind = r.choices(kinds, w)[0]
@@ -124,6 +132,13 @@ def generate(seed: int, count: int, hw: str = "v4") -> list:
             add(gap, "server", r.choice([30_000, 90_000, 180_000]))
         elif kind == "lcd":
             add(gap, "emu", "lcd " + r.choice(["glitch", "drop", "reset"]))
+        elif kind == "usb":
+            add(gap, "usb", r.choice(["on", "off"]))
+        elif kind == "sw1":
+            if r.random() < 0.8:  # well short of the 750 ms hold that powers it off
+                add(gap, "sw1", r.choice([30, 150, 400]))
+            else:  # held until the station is off, then pressed again
+                add(gap, "sw1off", r.choice([1000, 1500, 4000]))
     return acts[:count]
 
 
@@ -172,12 +187,16 @@ class Server:
         (srv / "logs").mkdir(exist_ok=True)
         env = dict(os.environ, SOCKET_PATH=self.sock)
         if self.e2e is None:
-            os.unlink(self.sock) if os.path.exists(self.sock) else None
+            for path in (self.sock, self.ctl_path):
+                os.unlink(path) if os.path.exists(path) else None
             # Older connector builds select fake FKMTime with this flag; newer ones always use it.
             env.update(E2E_SIM="1", E2E_CONTROL=self.ctl_path, E2E_LOG=str(srv / "e2e.jsonl"))
             self.e2e = subprocess.Popen([self.mc / "target/debug/e2e"], cwd=srv, env=env,
                                         stdout=self.log_file, stderr=self.log_file)
             time.sleep(0.8)
+            if not os.path.exists(self.ctl_path):  # e.g. the HIL runner of older micro-connectors
+                print(f"warning: {self.mc}/target/debug/e2e is not the fake FKMTime (no control "
+                      "socket): delegate decisions and the server checks fail", file=sys.stderr)
         env.update(DEV="1", NO_TLS="1", NO_BT="1", NO_MDNS="1", PORT=str(self.port),
                    FIRMWARE_DIR=str(srv / "fw"), DEVICE_LOGS=str(srv / "logs"),
                    RUST_LOG="none,backend=trace")
@@ -308,7 +327,7 @@ class Run:
         self.dir.mkdir(parents=True)
         job += args.job_base
         base = 20000 + job * 10
-        self.ports = dict(http=base, uart1=base + 1, control=base + 2, tap=base + 3)
+        self.ports = dict(http=base, uart1=base + 1, control=base + 2, cosim=base + 3)
         self.server_extra = getattr(args, "server_extra", None)
         self.server = Server(Path(args.mc).expanduser(), SRV_PORT + job, self.dir,
                              extra=self.server_extra)
@@ -321,9 +340,12 @@ class Run:
 
     # helpers
     def state(self, timeout=4.0) -> dict:
-        t0 = time.monotonic()
+        """`timeout` is emulated seconds: a busy host runs the emulator several times slower than
+        real time, and the console is quiet for ~1.5 s of every Wi-Fi association anyway (the
+        driver derives the WPA2 key at a higher priority than the firmware's tasks)."""
+        t0, waited, last = time.monotonic(), 0, self.emu.board.now
         self.emu.send("state")
-        while time.monotonic() - t0 < timeout:
+        while waited < timeout * 1e9:
             for line in self.emu.since(t0):
                 if line.startswith("@state "):
                     st = dict(kv.split("=", 1) for kv in line[7:].split() if "=" in kv)
@@ -332,7 +354,15 @@ class Run:
                         self.emu.send("screen")
                         raise Failure(f"LCD shows other text than the firmware wrote for {st['lcd']} ms")
                     return st
+            if self.emu.proc.poll() is not None:
+                self.check_alive()
+            if time.monotonic() - t0 > timeout * SLOW * 10:
+                raise Failure(f"no answer to `state`: the emulated clock moved {waited / 1e9:.1f} s "
+                              f"in {time.monotonic() - t0:.0f} s")
             time.sleep(0.05)
+            now = self.emu.board.now
+            waited += now - last if now >= last else now  # a reset starts the clock from 0
+            last = now
         raise Failure(f"no answer to `state` within {timeout}s (hang?)")
 
     def check_alive(self):
@@ -389,9 +419,20 @@ class Run:
         self.wait_for(lambda s: s.get("srv") == "Some(true)" and s.get("scene") == "WaitingForCompetitor",
                       180, "boot to idle with server")
 
+    def sleep(self, ms):
+        """`ms` of the firmware's time: steps are timed as the device sees them, also when a busy
+        machine runs the emulator slower than real time (at most SLOW× longer; a reset restarts
+        the emulated clock, which counts from 0 again)."""
+        left, last, t0 = ms * 1_000_000, self.emu.board.now, time.monotonic()
+        while left > 0 and time.monotonic() - t0 < ms / 1000 * SLOW + 1:
+            time.sleep(min(0.01, left / 1e9))
+            now = self.emu.board.now
+            left -= now - last if now >= last else now
+            last = now
+
     def do(self, act):
         delay, kind, *a = act
-        time.sleep(delay / 1000)
+        self.sleep(delay)
         self.executed.append([round(time.monotonic() - self.t0, 3), *act])
         if kind == "btn":
             self.emu.send(f"btn {a[0]} {a[1]}")
@@ -436,7 +477,7 @@ class Run:
                 time.sleep(0.5)
         elif kind == "wifi":  # radio torn down for a[0] ms
             self.emu.send("wifi off")
-            time.sleep(a[0] / 1000)
+            self.sleep(a[0])
             self.emu.send("wifi on")
         elif kind == "server":
             self.server.restart(a[0] / 1000)
@@ -444,16 +485,42 @@ class Run:
             before = self.state(timeout=6).get("time")
             self.expected_boots += 1
             self.emu.power_cycle()
-            time.sleep(2)
-            # the timer still shows its last time after a reboot: that must not become a solve
-            if before == "-1":
-                # frames of a plugged timer arrive long before the server is up
-                self.wait_for(lambda s: s.get("srv") == "Some(true)", 180, "server after reboot")
-                if (after := self.state(timeout=6).get("time")) != "-1":
-                    raise Failure(f"a solve ({after} ms) appeared after a reboot")
+            self.after_reboot(before)
+        elif kind == "usb":
+            self.emu.send(f"usb {a[0]}")
+        elif kind == "sw1":
+            self.emu.send(f"sw1 {a[0]}")
+        elif kind == "sw1off":
+            self.power_key_cycle(a[0])
         # a button press lasts `ms`; don't send the next action for the same press into it
         if kind == "btn" and a[1] > 3000:
-            time.sleep(a[1] / 1000)
+            self.sleep(a[1])
+
+    def after_reboot(self, before):
+        """The timer still shows its last time after a reboot: that must not become a solve."""
+        time.sleep(2)
+        if before == "-1":
+            # frames of a plugged timer arrive long before the server is up
+            self.wait_for(lambda s: s.get("srv") == "Some(true)", 180, "server after reboot")
+            if (after := self.state(timeout=6).get("time")) != "-1":
+                raise Failure(f"a solve ({after} ms) appeared after a reboot")
+
+    def power_key_cycle(self, hold):
+        """v5: SW1 held `hold` ms must power the station off (the firmware turns the PMIC off),
+        and a press turns it on again (a cold boot)."""
+        # key events in the first 1.5 s after a boot belong to the press that turned it on
+        self.wait_for(lambda s: int(s.get("up", 0)) > 3000, 30, "3 s of uptime")
+        before = self.state(timeout=6).get("time")
+        self.emu.send(f"sw1 {hold}")
+        t0 = time.monotonic()
+        while not self.emu.board.en_low:
+            if time.monotonic() - t0 > hold / 1000 * SLOW + 10:
+                raise Failure(f"the power key held {hold} ms did not turn the station off")
+            time.sleep(0.1)
+        time.sleep(0.5)
+        self.expected_boots += 1
+        self.emu.send("sw1 300")
+        self.after_reboot(before)
 
     def recover(self):
         """What a user who knows the device does to get back to idle. Fails ⇒ softlock."""
@@ -594,7 +661,7 @@ class Run:
 # ── driver ──────────────────────────────────────────────────────────────────────────────────
 
 def out_dir(seed, hw: str) -> Path:
-    """Logs of one run: sim/out/<seed> (v4), sim/out/v3-<seed>."""
+    """Logs of one run: sim/out/<seed> (v4), sim/out/<hw>-<seed> (v3, v5)."""
     return OUT / (str(seed) if hw == "v4" else f"{hw}-{seed}")
 
 
@@ -657,8 +724,8 @@ def main():
     p.add_argument("--chunk", type=int, default=40, help="recovery probe every N actions")
     p.add_argument("--hw", choices=["v3", "v4", "v5"], default=os.environ.get("SIM_HW", "v4"))
     p.add_argument("--cfg-exit", type=int, help="index of Exit in the config menu (v3: 5, v4: 6)")
-    p.add_argument("--mc", default="~/projects/micro-connector",
-                   help="micro-connector checkout with its fake FKMTime binary built")
+    p.add_argument("--mc", default=MC,
+                   help="micro-connector checkout with its fake FKMTime binary built (default: %(default)s)")
     p.add_argument("--sim-e2e", action="store_true",
                    help="compatibility option: e2e always plays FKMTime")
     p.add_argument("--shrink", action="store_true")
@@ -742,5 +809,6 @@ if __name__ == "__main__":
     assert a == b and generate(6, 300) != a
     assert {x[1] for x in a} >= {"btn", "card", "stk"}
     assert "emu" in {x[1] for x in generate(5, 300, "v3")} and "emu" not in {x[1] for x in a}
+    assert {"sw1", "sw1off", "usb"} <= {x[1] for x in generate(5, 600, "v5")}
     assert Stackmat.frame(b" ", 61_234) == b" 101234" + bytes([64 + 11]) + b"\n\r"
     main()

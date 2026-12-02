@@ -46,6 +46,14 @@
   .hw { padding: 16px 8px; font-weight: 600; }
   .hw small { display: block; font-weight: 400; color: var(--muted); font-size: 11px; }
   .held { font-variant-numeric: tabular-nums; color: var(--muted); font-size: 12px; margin-top: 6px; min-height: 1.4em; }
+  .board-row { display: flex; gap: 8px; align-items: center; margin-top: 8px; }
+  .board-row button { flex: 1; }
+  .led { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: var(--muted);
+         white-space: nowrap; font-variant-numeric: tabular-nums; }
+  .led::before { content: ""; width: 10px; height: 10px; border-radius: 50%; background: var(--line); }
+  .led.lit { color: var(--ink); }
+  .led.lit::before { background: var(--accent); box-shadow: 0 0 6px var(--accent); }
+  #pwr-off { color: var(--bad); font-size: 12px; margin-top: 6px; }
   .row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
   input[type=text] { font: inherit; color: var(--ink); background: var(--bg); border: 1px solid var(--line);
                      border-radius: 8px; padding: 9px 10px; width: 140px; min-width: 0; }
@@ -78,8 +86,14 @@
         <button class="hw" data-btn="3">Submit<small>key 3</small></button>
         <button class="hw" data-btn="4">Penalty<small>key 4</small></button>
       </div>
+      <div class="board-row only-v45">
+        <button class="hw only-v5" id="sw1">Power key<small>SW1 · key P</small></button>
+        <span class="led" id="buzzer" aria-live="polite">Buzzer</span>
+      </div>
       <div class="held" id="held" aria-live="polite"></div>
-      <p class="hint">Hold a button as long as you'd hold the real one (e.g. Submit 10 s = config menu).</p>
+      <div id="pwr-off" class="hidden" role="status">Off (the firmware turned the PMIC off). Press the power key to turn it on.</div>
+      <p class="hint">Hold a button as long as you'd hold the real one (e.g. Submit 10 s = config menu<span class="only-v5">,
+        power key ¾ s = off</span>).</p>
     </section>
     <section class="panel">
       <h2>Stackmat</h2>
@@ -113,6 +127,7 @@
         <span id="bat-v">100%</span>
       </div>
       <div class="row" style="margin-top:10px">
+        <button id="usb" class="only-v45" aria-pressed="false">USB unplugged</button>
         <button id="wifi" aria-pressed="true">Wi-Fi on</button>
         <button id="server" aria-pressed="true">Server on</button>
         <button id="power">Power cycle</button>
@@ -137,9 +152,12 @@ const send = (target, arg = "") =>
 const ctx = $("oled").getContext("2d");
 const img = ctx.createImageData(128, 64);
 function rgb(v) { const c = document.createElement("canvas").getContext("2d"); c.fillStyle = v; c.fillRect(0, 0, 1, 1); return c.getImageData(0, 0, 1, 1).data; }
-let on, off;
-function drawOled(hex) {
-  if (!on) { const css = getComputedStyle(document.documentElement); on = rgb(css.getPropertyValue("--oled-px")); off = rgb(css.getPropertyValue("--oled-bg")); }
+let px, bg;
+// f: {gram: 1024 bytes hex, on: "0"|"1" (display on), contrast: 0..255 (0x80 normal, 0x10 dimmed)}
+function drawOled(f) {
+  if (!px) { const css = getComputedStyle(document.documentElement); px = rgb(css.getPropertyValue("--oled-px")); bg = rgb(css.getPropertyValue("--oled-bg")); }
+  const hex = f.on === "0" ? "" : f.gram || "", k = 0.3 + 0.7 * Math.min(1, (+f.contrast || 0x80) / 0x80);
+  const on = [0, 1, 2].map((i) => Math.round(bg[i] + (px[i] - bg[i]) * k)), off = bg;
   for (let i = 0; i < 1024; i++) {
     const b = hex ? parseInt(hex.substr(i * 2, 2), 16) : 0, x = i % 128, page = i >> 7;
     for (let bit = 0; bit < 8; bit++) {
@@ -179,19 +197,23 @@ function drawLcd(f) {
 function setHw(hw) {
   $("oled").classList.toggle("hidden", hw === "v3");
   $("lcd").classList.toggle("hidden", hw !== "v3");
+  document.querySelectorAll(".only-v45").forEach((el) => el.classList.toggle("hidden", hw === "v3"));
+  document.querySelectorAll(".only-v5").forEach((el) => el.classList.toggle("hidden", hw !== "v5"));
 }
 
 // hardware buttons: held until released (the firmware times the hold itself)
+// (n = 1-4, or "p" for the v5 power key SW1)
 const holding = new Map();
+const holdCmd = (n, ms) => n === "p" ? `sw1 ${ms}` : `btn ${n} ${ms}`;
 function press(n, el) {
   if (holding.has(n)) return;
   holding.set(n, performance.now()); el?.classList.add("down");
-  send("emu", `btn ${n} 600000`);
+  send("emu", holdCmd(n, 600000));
 }
 function release(n, el) {
   if (!holding.has(n)) return;
   holding.delete(n); el?.classList.remove("down");
-  send("emu", `btn ${n} 0`);
+  send("emu", holdCmd(n, 0));
 }
 document.querySelectorAll("[data-btn]").forEach((el) => {
   const n = +el.dataset.btn;
@@ -199,10 +221,17 @@ document.querySelectorAll("[data-btn]").forEach((el) => {
   el.addEventListener("pointerup", () => release(n, el));
   el.addEventListener("pointercancel", () => release(n, el));
 });
+{
+  const el = $("sw1");
+  el.addEventListener("pointerdown", (e) => { el.setPointerCapture(e.pointerId); press("p", el); });
+  el.addEventListener("pointerup", () => release("p", el));
+  el.addEventListener("pointercancel", () => release("p", el));
+}
+const NAMES = { 1: "Inspect", 2: "Delegate", 3: "Submit", 4: "Penalty", p: "Power key" };
 setInterval(() => {
   const now = performance.now();
   $("held").textContent = [...holding].map(([n, t]) =>
-    `${["", "Inspect", "Delegate", "Submit", "Penalty"][n]} held ${((now - t) / 1000).toFixed(1)} s`).join(" · ");
+    `${NAMES[n]} held ${((now - t) / 1000).toFixed(1)} s`).join(" · ");
 }, 100);
 
 // stackmat (shown time is tracked here; the fake timer keeps its own)
@@ -222,6 +251,7 @@ function toggle(el, onText, offText, cb) {
   };
 }
 toggle($("stk-plug"), "Plugged in", "Unplugged", (on) => send("stk", on ? "on" : "off"));
+toggle($("usb"), "USB plugged in", "USB unplugged", (on) => send("emu", on ? "usb on" : "usb off"));
 toggle($("wifi"), "Wi-Fi on", "Wi-Fi off", (on) => send("emu", on ? "wifi on" : "wifi off"));
 toggle($("server"), "Server on", "Server off", (on) => send("server", on ? "start" : "stop"));
 $("power").onclick = () => send("power");
@@ -231,14 +261,17 @@ document.addEventListener("keydown", (e) => {
   if (e.target.tagName === "INPUT" || e.repeat) return;
   const btn = document.querySelector(`[data-btn="${e.key}"]`);
   if (btn) { press(+e.key, btn); e.preventDefault(); }
+  else if (e.key === "p" && !$("sw1").classList.contains("hidden")) press("p", $("sw1"));
   else if (e.code === "Space") { started === null ? stk.start() : stk.stop(); e.preventDefault(); }
   else if (e.key === "r") stk.reset();
 });
 document.addEventListener("keyup", (e) => {
   const btn = document.querySelector(`[data-btn="${e.key}"]`);
   if (btn) release(+e.key, btn);
+  else if (e.key === "p") release("p", $("sw1"));
 });
-window.addEventListener("blur", () => holding.forEach((_, n) => release(n, document.querySelector(`[data-btn="${n}"]`))));
+window.addEventListener("blur", () => holding.forEach((_, n) =>
+  release(n, n === "p" ? $("sw1") : document.querySelector(`[data-btn="${n}"]`))));
 
 // cards & battery
 document.querySelectorAll("[data-card]").forEach((el) => el.onclick = () => send("emu", `card ${el.dataset.card}`));
@@ -249,10 +282,16 @@ $("bat").onchange = () => send("emu", `bat ${$("bat").value}`);
 
 // state & log
 const SHOW = { scene: "Scene", comp: "Competitor", judge: "Judge", time: "Time (ms)", pen: "Penalty",
-               menu: "Menu", wifi: "Wi-Fi", srv: "Server", stk: "Stackmat", added: "Added", errs: "Errors" };
+               menu: "Menu", wifi: "Wi-Fi", srv: "Server", stk: "Stackmat", added: "Added", usb: "USB",
+               errs: "Errors" };
 function showState(s) {
   $("state").innerHTML = "";
   for (const [k, label] of Object.entries(SHOW)) {
+    if (k === "usb") {  // the board's, also after a reload
+      if (!(k in s)) continue;
+      $("usb").setAttribute("aria-pressed", s.usb === "1");
+      $("usb").textContent = s.usb === "1" ? "USB plugged in" : "USB unplugged";
+    }
     const v = s[k] ?? "–", dt = document.createElement("dt"), dd = document.createElement("dd");
     dt.textContent = label; dd.textContent = v;
     if (v === "Some(true)") dd.className = "ok"; else if (v === "Some(false)") dd.className = "bad";
@@ -272,10 +311,20 @@ es.onopen = () => { $("conn").textContent = "connected"; $("conn").className = "
 es.onerror = () => { $("conn").textContent = "disconnected (is sim/web.py running?)"; $("conn").className = "bad"; };
 es.addEventListener("hw", (e) => setHw(JSON.parse(e.data)));
 es.addEventListener("oled", (e) => drawOled(JSON.parse(e.data)));
+// the buzzer: lit while the LEDC toggles its pad (a beep is 100 ms; shown for at least 200 ms)
+let beeping = false, beepUntil = 0;
+es.addEventListener("buzzer", (e) => {
+  const b = JSON.parse(e.data), el = $("buzzer");
+  beeping = !!b;
+  if (b) { el.classList.add("lit"); el.textContent = `Buzzer ${(b.freq / 1000).toFixed(1)} kHz, ${b.duty}%`; beepUntil = performance.now() + 200; }
+  else setTimeout(() => { if (!beeping) { el.classList.remove("lit"); el.textContent = "Buzzer"; } },
+                  Math.max(0, beepUntil - performance.now()));
+});
+es.addEventListener("power", (e) => $("pwr-off").classList.toggle("hidden", JSON.parse(e.data) !== "off"));
 es.addEventListener("lcd", (e) => drawLcd(JSON.parse(e.data)));
 es.addEventListener("state", (e) => showState(JSON.parse(e.data)));
 es.addEventListener("log", (e) => addLog(JSON.parse(e.data)));
-drawOled(""); drawLcd({ bl: "1" });
+drawOled({ on: "0" }); drawLcd({ bl: "1" });
 </script>
 </body>
 </html>

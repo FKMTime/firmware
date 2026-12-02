@@ -199,11 +199,13 @@ async fn main(spawner: Spawner) {
         "battery_v3::battery_read_task",
         battery_v3::battery_read_task(board.battery, board.adc1, global_state),
     );
+    #[cfg(all(feature = "v3", feature = "sim"))]
+    sim::set_matrix_ack(board.matrix_ack);
     #[cfg(feature = "sim")]
     spawn_task(
         &spawner,
         "sim::command_task",
-        sim::command_task(global_state),
+        sim::command_task(global_state, board.usb_device),
     );
     #[cfg(all(feature = "v4", not(feature = "v5")))]
     spawn_task(

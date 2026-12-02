@@ -1034,7 +1034,7 @@ class Day:
             for i in range(n):
                 base = 20000 + (self.args.job_base + self.job * n + i) * 10
                 stations.append(Station(i, self.dir, self.server, self.image,
-                                        dict(http=base, uart1=base + 1, control=base + 2, tap=base + 3), self.args,
+                                        dict(http=base, uart1=base + 1, control=base + 2, cosim=base + 3), self.args,
                                         self.restart_lock))
             for st in stations:
                 st.boot()
