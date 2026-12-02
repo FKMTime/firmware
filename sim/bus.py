@@ -3,12 +3,13 @@
 (`--cosim-tcp`, sim/cosim.py), wired like the real PCBs, around the device models of
 sim/devices.py. The firmware runs its real drivers against them.
 
-  python3 sim/bus.py run --hw v3 --bin target/sim-v3/sim.bin --elf ...   # interactive device
+  python3 sim/bus.py run --hw v3 --bin target/sim-v3/sim.bin --elf ... [esp-emu args]   # device
   python3 sim/bus.py nvs <image.bin> [ws_url]                           # seed Wi-Fi into NVS
 
-Interactive commands: btn <1-4> [ms] | card <uid> | bat <0-100> | screen | lcd|oled raw |
-lcd glitch|drop|reset|stats | rfid error [n] | i2c nack <addr hex> [n]; anything else
-(state, heap, wifi off|on) goes to the firmware's console.
+Interactive commands: btn <1-4> [ms] | card <uid> | bat <0-100> | usb on|off (v4/v5) |
+sw1 [ms] (v5 power key) | screen | lcd|oled raw | lcd glitch|drop|reset|stats (v3) |
+rfid error [n] | i2c nack <addr hex> [n]; anything else (state, heap, wifi off|on) goes to the
+firmware's console.
 """
 import argparse
 import os
@@ -26,16 +27,29 @@ import cosim
 from devices import AXP2101, BQ27441, MFRC522, SSD1309, Card, Chain595, HD44780
 
 ROOT = Path(__file__).resolve().parent.parent
-EMU = shutil.which("esp-emu") or str(Path.home() / ".local/bin/esp-emu")
-CARD_IN_FIELD_S = 3.0
-PRESS_LEAD_NS = 5_000_000  # a v4 press starts this far ahead of the emulated clock, to land on time
+# esp-emu and esp-nvs-partition-tool: on PATH, in ~/.local/bin, or (the tool) an esp-nvs checkout
+TOOL_PATH = os.pathsep.join([os.environ.get("PATH", ""), str(Path.home() / ".local/bin"),
+                             str(Path.home() / "projects/esp-nvs/target/debug")])
+EMU = shutil.which("esp-emu", path=TOOL_PATH) or "esp-emu"
+# On the emulated clock, which lags the host's when the machine is busy: a card in the field and a
+# press last what the firmware should see, and a press of a button still down (sent faster than
+# the emulator runs) starts once it is let go, as a finger's would (a gap over the 30 ms debounce)
+CARD_IN_FIELD_NS = 3_000_000_000
+PRESS_LEAD_NS = 5_000_000  # a v4/v5 press starts this far ahead of the emulated clock, to land on time
+PRESS_GAP_NS = 50_000_000
 NVS_OFFSET, NVS_SIZE = 0x9000, 0x4000  # partitions.csv
-NVS_TOOL = os.environ.get("SIM_NVS_TOOL", str(Path.home() / "projects/esp-nvs/target/debug/esp-nvs-partition-tool"))
+NVS_TOOL = os.environ.get("SIM_NVS_TOOL") or shutil.which("esp-nvs-partition-tool", path=TOOL_PATH) \
+    or "esp-nvs-partition-tool"
 
-# v4: buttons on GPIO0-3 (high while pressed), I2C on SCL 9 / SDA 8
+# v4/v5: buttons on GPIO0-3 (high while pressed), I2C on SCL 9 / SDA 8, the buzzer on LEDC
+# (GPIO4), the OLED's reset on GPIO7
 V4_SCL, V4_SDA = 9, 8
 I2C_DEVICES = {0x3C: "oled", 0x55: "gauge", 0x28: "rfid"}
 V5_DEVICES = {0x3C: "oled", 0x34: "gauge", 0x28: "rfid"}  # AXP2101 instead of the BQ27441
+BUZZER, OLED_RST = 4, 7
+# v5: the AXP2101's IRQ (open drain, R4 pull-up); a power key press this long turns it on
+PMIC_IRQ = 5
+SW1_ON_NS = 128_000_000  # REG 27H as the firmware sets it
 # v3: 74HC595 chain (data/clock/latch), the button matrix's column, SPI, battery divider
 SR_DATA, SR_CLOCK, SR_LATCH = 10, 21, 1
 MATRIX_IN = 3
@@ -55,22 +69,30 @@ class Board:
         self.send = lambda *msgs: None
         self.now = 0  # emulated ns, as of the last message from the bus
         self.raw, self.last_print, self.printed = False, 0.0, None
-        self.held = {}  # button 1-4 → (start ns, end ns) on the emulated clock
+        self.held = {}  # button 1-4 → [(start ns, end ns)] presses on the emulated clock
         self.battery = 100
         self.rfid = MFRC522()
-        self.card_since = 0.0
+        self.card_until = 0  # emulated ns
         self.cards = {}  # uid → Card: what was written to a card stays on it
         self.nack = {}  # i2c address → NACKs left
+        self.driven = {}  # pin → the level last driven on it
         if hw == "v3":
             self.chain, self.lcd, self.levels, self.cs_low = Chain595(2), HD44780(), {}, False
-            self.driven = {}  # pin → the level last driven on it
         else:
             self.oled, self.gauge = SSD1309(), AXP2101() if hw == "v5" else BQ27441()
             self.i2c_devices = V5_DEVICES if hw == "v5" else I2C_DEVICES
+            self.buzzer = None  # (Hz, duty %) while it sounds
+            self.sw1 = None  # v5 power key: [start ns, end ns, press reported]
+            # v5 off: the PMIC off, the chip held in reset (EN low); SW1 then on the host's clock,
+            # [start s, end s] (esp-emu 1.1.0 runs the emulated clock unpaced while EN is low)
+            self.en_low, self.sw1_off = False, None
 
     def claims(self) -> list:
         if self.hw != "v3":
-            return [cosim.gpio_claim(drive=range(4))] + [cosim.i2c_claim(a, V4_SCL, V4_SDA) for a in self.i2c_devices]
+            drive = [0, 1, 2, 3] + ([PMIC_IRQ] if self.hw == "v5" else [])
+            return ([cosim.gpio_claim(drive=drive, watch=[OLED_RST], pwm=[BUZZER])]
+                    + [cosim.i2c_claim(a, V4_SCL, V4_SDA) for a in self.i2c_devices]
+                    + ([cosim.en_claim()] if self.hw == "v5" else []))  # the PMIC makes VCC
         # The SPI controller puts no chip select on a pad (the MFRC522's is a shift register
         # output), so the emulator routes its transfers by a GPIO chip select's level: the latch
         # pad, low outside the latch pulse, stands in for it, and the chain's CS output decides.
@@ -83,36 +105,134 @@ class Board:
             self.levels = {p: pin_levels >> p & 1 for p in (SR_DATA, SR_CLOCK, SR_LATCH)}
             self.drive(MATRIX_IN, False)
             self.send(cosim.analog_drive(BATTERY_PAD, self.battery_pad_mv()))
+        elif self.hw == "v5":
+            self.irq_line()
 
-    def chip_reset(self, pin_levels: int):
+    def chip_reset(self, pin_levels: int, t_ns: int):
         """The MCU reset, the board did not. The emulator dropped what was scheduled, so held
-        buttons are let go; the emulated clock starts again."""
+        buttons are let go; the emulated clock starts again (at `t_ns`)."""
         if self.hw != "v3":
             self.send(*(cosim.gpio_drive(0, b - 1, False) for b in self.held))
+            if self.sw1:  # still held: same press on the new timeline
+                self.sw1[:2] = [x - self.now + t_ns for x in self.sw1[:2]]
         else:
             self.levels = {p: pin_levels >> p & 1 for p in (SR_DATA, SR_CLOCK, SR_LATCH)}
             self.lcd.busy_until = 0
         self.held.clear()
+        self.card_until += t_ns - self.now  # the card stays in the field
 
     def held_mask(self):
-        return sum(1 << (b - 1) for b, (_, end) in self.held.items() if self.now < end)
+        return sum(1 << (b - 1) for b, presses in self.held.items() if any(self.now < e for _, e in presses))
 
-    def power_on(self):
-        """Power cycle: the peripherals reset with the MCU."""
+    def press(self, b: int, ms: int):
+        """Button `b` down for `ms` of emulated time (0: let go of a press held open, e.g.
+        `btn 1 600000`). v4/v5: GPIO0..3 high while pressed, scheduled in the emulator."""
+        start = self.now + PRESS_LEAD_NS if self.hw != "v3" else self.now
+        presses = [p for p in self.held.get(b, []) if p[1] > self.now]
+        if ms == 0:
+            presses = [(s, min(e, start)) if s < start else (s, e) for s, e in presses]
+            if self.hw != "v3":
+                self.send(cosim.gpio_drive(start, b - 1, False))
+        else:
+            if presses:
+                start = max(start, presses[-1][1] + PRESS_GAP_NS)
+            end = start + ms * 1_000_000
+            presses.append((start, end))
+            if self.hw != "v3":
+                self.send(cosim.gpio_drive(start, b - 1, True), cosim.gpio_drive(end, b - 1, False))
+        self.held[b] = presses
+
+    def power_on(self) -> bool:
+        """Power cycle: the peripherals reset with the MCU (v5: as if SW1 turned it off and on).
+        True when that let go of EN (v5 was off), which restarts the chip by itself."""
         self.rfid.soft_reset()
         if self.hw == "v3":
             self.lcd.reset()
             self.chain = Chain595(2)
+            return False
+        self.oled = SSD1309()
+        if self.hw != "v5":
+            return False
+        was_off, self.en_low = self.en_low, False
+        self.gauge.power_on(AXP2101.PWRON_KEY)
+        self.sw1 = self.sw1_off = None
+        self.irq_line()
+        if was_off:
+            self.send(cosim.en_drive(0, True))
+            self.emit("@power on")
+        return was_off
+
+    def power_off(self):
+        """v5: the firmware turned the PMIC off. Every rail goes: the chip is held in reset
+        (EN low) until SW1, the OLED and the MFRC522 lose power."""
+        if self.en_low:
+            return
+        self.en_low = True
+        self.send(cosim.en_drive(0, False))
+        if self.buzzer:
+            self.emit("@buzzer off")
+        self.oled, self.buzzer, self.sw1 = SSD1309(), None, None  # a held key must be pressed again
+        self.sw1_off = None
+        self.rfid.soft_reset()
+        self.emit("@power off")
+        self.emit("power: off (AXP2101 REG 10H); `sw1` turns it on")
 
     def drive(self, pin: int, level: bool):
         if self.driven.get(pin) != level:
             self.driven[pin] = level
             self.send(cosim.gpio_drive(0, pin, level))  # (a time passed: at once)
 
+    def irq_line(self):
+        """v5: the AXP2101's IRQ low while an enabled IRQ is pending (else R4 pulls it up)."""
+        self.drive(PMIC_IRQ, not self.gauge.irq_low())
+
+    def press_sw1(self, ms: int):
+        """v5's power key, `ms` long (0: let go of a press held open, e.g. `sw1 600000`)."""
+        if self.en_low:
+            t = time.monotonic()
+            if ms:
+                self.sw1_off = [t, t + ms / 1000]
+            elif self.sw1_off:
+                self.sw1_off[1] = min(self.sw1_off[1], t)
+            return self.off_tick()
+        if ms:
+            self.sw1 = [self.now, self.now + ms * 1_000_000, False]
+        elif self.sw1:
+            self.sw1[1] = min(self.sw1[1], self.now)
+        self.advance()
+
+    def off_tick(self):
+        """v5 off: a press of SW1 long enough turns the PMIC on, which lets go of EN."""
+        if not self.sw1_off:
+            return
+        start, end = self.sw1_off
+        now, on_s = time.monotonic(), SW1_ON_NS / 1e9
+        if end - start >= on_s and now >= start + on_s:
+            rest = int((end - now) * 1e9)
+            self.power_on()
+            self.sw1 = [self.now, self.now + rest, True]  # the press that turned it on raises no IRQ
+        elif now >= end:
+            self.sw1_off = None  # too short
+
     # bus traffic
+    def advance(self):
+        """The emulated clock moved (`now`): v5's power key on it."""
+        if self.hw != "v5" or self.sw1 is None or self.en_low:
+            return
+        start, end, reported = self.sw1
+        if not reported and self.now >= start:
+            self.gauge.key(True)
+            self.sw1[2] = True
+        if self.now >= end:
+            self.gauge.key(False)
+            self.sw1 = None
+        self.irq_line()
+
     def level(self, pin: int, high: bool, t_ns: int):
-        """A watched pin's edge (v3: the shift register chain)."""
+        """A watched pin's edge (v3: the shift register chain; v4/v5: the OLED's reset)."""
         if self.hw != "v3":
+            if pin == OLED_RST and not high:
+                self.oled.reset()
             return
         if pin == SR_DATA:
             self.chain.data = high
@@ -123,6 +243,15 @@ class Board:
                 self.chain.latch()
                 self.latched(t_ns)
         self.levels[pin] = high
+
+    def pwm(self, pin: int, period_ns: int, high_ns: int):
+        """v4/v5: the LEDC waveform on the buzzer pad; it sounds while the pad toggles."""
+        if pin != BUZZER:
+            return
+        beep = (round(1e9 / period_ns), round(100 * high_ns / period_ns)) if 0 < high_ns < period_ns else None
+        if beep != self.buzzer:
+            self.buzzer = beep
+            self.emit(f"@buzzer on freq={beep[0]} duty={beep[1]}" if beep else "@buzzer off")
 
     def latched(self, t_ns: int):
         # LCD register: ShifterPin bit b = mask 0x80 >> b: CS, backlight, RS, E, DB4..DB7
@@ -138,8 +267,7 @@ class Board:
         rows = self.chain.reg(0)
         if rows in (0x80, 0x40, 0x20, 0x10):
             b = 9 - rows.bit_length()
-            start, end = self.held.get(b, (0, 0))
-            self.drive(MATRIX_IN, start <= t_ns < end)
+            self.drive(MATRIX_IN, any(s <= t_ns < e for s, e in self.held.get(b, ())))
             self.drive(MATRIX_ACK, bool((b - 1) & 1))
 
     def i2c(self, addr: int, write: bytes, read_len: int):
@@ -153,7 +281,13 @@ class Board:
         if write:
             {"oled": self.oled.write, "gauge": self.gauge.write, "rfid": self.rfid.i2c_write}[dev](write)
         if dev == "gauge":
-            return True, self.gauge.read(read_len)
+            data = self.gauge.read(read_len)
+            if self.hw == "v5":
+                if self.gauge.off:
+                    self.power_off()
+                else:
+                    self.irq_line()  # a write may have cleared what was pending
+            return True, data
         return True, self.rfid.i2c_read(read_len) if dev == "rfid" else bytes(read_len)
 
     def spi(self, tx: bytes, rx_len: int) -> bytes:
@@ -183,24 +317,30 @@ class Board:
         if not w:
             return False
         num = lambda i, d=None: int(w[i], 0) if len(w) > i and w[i].lstrip("-").isdigit() else d
-        if w[0] == "btn" and num(1) in (1, 2, 3, 4):
-            b, ms = num(1), num(2, 150)
-            start = self.now + PRESS_LEAD_NS if self.hw != "v3" else self.now
-            end = start + ms * 1_000_000
-            self.held[b] = (start, end)
-            if self.hw != "v3":  # GPIO0..3 high while pressed, timed on the emulated clock
-                self.send(cosim.gpio_drive(start, b - 1, ms > 0), cosim.gpio_drive(end, b - 1, False))
+        if w[0] == "btn" and num(1) in (1, 2, 3, 4) and num(2, 150) >= 0:
+            self.press(num(1), num(2, 150))
+        elif w[0] == "sw1" and self.hw == "v5" and num(1, 150) >= 0:
+            self.press_sw1(num(1, 150))
         elif w[0] == "card" and num(1) is not None:
             uid = num(1) & ((1 << 56) - 1)
             self.rfid.card = self.cards.setdefault(uid, Card(uid))
             self.rfid.card.state = "idle"
-            self.card_since = time.monotonic()
+            self.card_until = self.now + CARD_IN_FIELD_NS
         elif w[0] == "bat" and num(1) is not None and 0 <= num(1) <= 100:
             self.battery = num(1)
-            if self.hw != "v3":
+            if self.hw == "v5":
+                self.gauge.set_percent(num(1))
+                self.irq_line()
+            elif self.hw == "v4":
                 self.gauge.percent = num(1)
             else:
                 self.send(cosim.analog_drive(BATTERY_PAD, self.battery_pad_mv()))
+        elif w[0] == "usb" and self.hw != "v3" and w[1:2] in (["on"], ["off"]):
+            if self.hw == "v5":
+                self.gauge.set_usb(w[1] == "on")
+                self.irq_line()
+            else:
+                self.gauge.usb = w[1] == "on"
         elif w[0] == "screen":
             self.print_display(force=True)
         elif w[0] in ("oled", "lcd") and w[1:2] == ["raw"]:
@@ -229,15 +369,17 @@ class Board:
 
     # display
     def tick(self):
-        if self.rfid.card and time.monotonic() - self.card_since > CARD_IN_FIELD_S:
+        if self.rfid.card and self.now >= self.card_until:
             self.rfid.card = None
+        if self.hw == "v5" and self.en_low:
+            self.off_tick()
         self.print_display()
 
     def frame(self):
         if self.hw == "v3":
             bl = bool(self.chain.reg(1) & 0x40)
             return (tuple(bytes(r) for r in self.lcd.visible()), self.lcd.cursor_pos(), bl)
-        return bytes(self.oled.gram)
+        return bytes(self.oled.gram), self.oled.on, self.oled.contrast
 
     def print_display(self, force=False):
         now = time.monotonic()
@@ -248,9 +390,12 @@ class Board:
             return
         self.printed, self.last_print = f, now
         if self.hw != "v3":
+            gram, on, contrast = f
             if self.raw:
-                return self.emit("@oled " + f.hex())
-            self.emit("┌" + "─" * 128 + "┐")
+                return self.emit(f"@oled {gram.hex()} on={int(on)} contrast={contrast}")
+            if not on:
+                return self.emit("OLED: display off")
+            self.emit("┌" + "─" * 128 + "┐" + (f" (contrast {contrast:#04x})" if contrast < 0x40 else ""))
             for row in range(32):
                 self.emit("│" + "".join(" ▀▄█"[self.oled.pixel(x, 2 * row) | self.oled.pixel(x, 2 * row + 1) << 1]
                                          for x in range(128)) + "│")
@@ -294,14 +439,18 @@ class Bus:
         while (frame := link.recv()) is not None:
             _, t, m = frame
             with b.lock:
+                if 9 in m:  # ChipReset: a new timeline from `t`
+                    b.chip_reset(cosim.decode(m[9]).get(1, 0), t)
                 b.now = t
+                b.advance()
                 if 3 in m:  # GpioLevel
                     lv = cosim.decode(m[3])
                     b.level(lv.get(1, 0), bool(lv.get(2, 0)), t)
                 elif 7 in m:  # BusRequest
                     self.request(cosim.decode(m[7]))
-                elif 9 in m:  # ChipReset
-                    b.chip_reset(cosim.decode(m[9]).get(1, 0))
+                elif 12 in m:  # PwmState
+                    pwm = cosim.decode(m[12])
+                    b.pwm(pwm.get(1, 0), pwm.get(2, 0), pwm.get(3, 0))
                 elif 5 in m:  # RegisterAck
                     ack = cosim.decode(m[5])
                     if not ack.get(5):
@@ -335,7 +484,8 @@ class Emu:
     own log goes to `<log>.emu.log`. `send` takes device commands (card, btn, …) itself and
     passes the rest (state, wifi) to the console."""
 
-    def __init__(self, bin_: Path, elf: Path, ports: dict, log: Path, efuse: Path = None, hw: str = "v4"):
+    def __init__(self, bin_: Path, elf: Path, ports: dict, log: Path, efuse: Path = None, hw: str = "v4",
+                 emu_args=()):
         self.log = open(log, "w", buffering=1)
         self.lines, self.lock = [], threading.Lock()
         self.lcd_bad_since, self.lcd_sampled = None, 0.0
@@ -352,7 +502,7 @@ class Emu:
              "--console", "usb-jtag",
              "--control-tcp", f"127.0.0.1:{ports['control']}",
              "--no-panic-intercept",  # the firmware's own panic handler: backtrace saved, reboot
-             "--log-file", str(log.with_suffix(".emu.log")), *extra],
+             "--log-file", str(log.with_suffix(".emu.log")), *extra, *emu_args],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, bufsize=0)
         self.control = ports["control"]
         self.board = Board(hw, self.add)
@@ -369,17 +519,19 @@ class Emu:
             self.lines.append((now, line))
 
     def annotate(self, line: str) -> str:
-        """Adds what only the host knows: held buttons, and on v3 how long (ms) the LCD has
-        shown something else than the firmware wrote (`lcdtext`)."""
+        """Adds what only the host knows: held buttons, v4/v5 USB plugged in, and on v3 how long
+        (emulated ms) the LCD has shown something else than the firmware wrote (`lcdtext`)."""
         kv = dict(x.split("=", 1) for x in line[7:].split() if "=" in x)
         with self.board.lock:
             line += f" held={self.board.held_mask()}"
+            if self.board.hw != "v3":
+                line += f" usb={int(self.board.gauge.usb)}"
             if "lcdtext" in kv and self.board.hw == "v3":
                 shown = b"".join(bytes(r) for r in self.board.lcd.visible()).hex()
-                now = time.monotonic()
+                now = int(kv.get("up", 0)) / 1000  # the firmware's clock: emulated s
                 if shown == kv["lcdtext"]:
                     self.lcd_bad_since = None
-                elif self.lcd_bad_since is None or now - self.lcd_sampled > 3.0:
+                elif self.lcd_bad_since is None or not 0 <= now - self.lcd_sampled <= 3.0:
                     # only back-to-back samples tell it stayed wrong (scrolling rewrites briefly)
                     self.lcd_bad_since = now
                 self.lcd_sampled = now
@@ -423,8 +575,9 @@ class Emu:
 
     def power_cycle(self):
         with self.board.lock:
-            self.board.power_on()
-        self.control_cmd("reset")
+            restarted = self.board.power_on()
+        if not restarted:
+            self.control_cmd("reset")
 
     def reseed(self, nvs_bin: Path):
         """Writes the seeded NVS partition back (after `Reset settings`) and reboots."""
@@ -476,13 +629,15 @@ def main():
     n = sub.add_parser("nvs")
     n.add_argument("image")
     n.add_argument("ws_url", nargs="?", default="")
-    a = p.parse_args()
+    a, emu_args = p.parse_known_args()  # run: the rest goes to esp-emu (e.g. --timeout 60s)
+    if emu_args and a.cmd != "run":
+        p.error(f"unrecognized arguments: {' '.join(emu_args)}")
     if a.cmd == "nvs":
         seed_image(Path(a.image), a.ws_url)
         return
     log = ROOT / "target" / f"sim-{a.hw}.log"
     emu = Emu(Path(a.bin), Path(a.elf), dict(http=a.http, uart1=a.uart1, control=a.control, cosim=a.cosim),
-              log, hw=a.hw)
+              log, hw=a.hw, emu_args=emu_args)
     seen = 0
 
     def echo():

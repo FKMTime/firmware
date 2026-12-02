@@ -60,4 +60,4 @@ espflash save-image --chip esp32c3 --merge --partition-table partitions.csv "$EL
 # firmware port 80 (its own AP while provisioning) on host :18080; `reset` on :5557 keeps flash
 exec python3 sim/bus.py run --hw "$HW" --bin "$T/sim.bin" --elf "$ELF" \
     --http "${SIM_HTTP_PORT:-18080}" --uart1 "${SIM_UART1_PORT:-5556}" \
-    --control "${SIM_CONTROL_PORT:-5557}" --cosim "${SIM_COSIM_PORT:-5558}"
+    --control "${SIM_CONTROL_PORT:-5557}" --cosim "${SIM_COSIM_PORT:-5558}" "$@"

@@ -156,23 +156,44 @@ class Chain595:
         return self.latched >> (8 * (self.n - 1 - i)) & 0xFF
 
 
-# ── SSD1309 OLED (v4) ───────────────────────────────────────────────────────────────────────
+# ── SSD1309 OLED (v4, v5) ───────────────────────────────────────────────────────────────────
+
+SSD1309_ARGS = {0x81: 1, 0xD5: 1, 0xA8: 1, 0xD3: 1, 0xAD: 1, 0xD9: 1, 0xDB: 1, 0xDA: 1, 0x20: 1,
+                0x8D: 1, 0xFD: 1, 0x21: 2, 0x22: 2}  # commands with argument bytes
+
 
 class SSD1309:
-    """Page addressing (what the firmware's driver uses) into a 1 KB GRAM."""
+    """Page addressing (what the firmware's driver uses) into a 1 KB GRAM, display on/off and
+    contrast. `reset()` is the RST pin: registers to their defaults (display off), GRAM kept."""
 
     def __init__(self):
-        self.gram, self.page, self.col, self.dirty = bytearray(1024), 0, 0, True
+        self.gram, self.page, self.col = bytearray(1024), 0, 0
+        self.reset()
+
+    def reset(self):
+        self.on, self.contrast = False, 0x7F
 
     def write(self, b: bytes):
-        if len(b) == 4 and b[0] == 0x00 and 0xB0 <= b[1] <= 0xB7 and b[2] <= 0x0F and 0x10 <= b[3] <= 0x17:
-            self.page, self.col = b[1] & 7, b[2] | (b[3] & 0x0F) << 4
-        elif b[:1] == b"\x40":
+        if b[:1] == b"\x40":
             for x in b[1:]:
                 if self.col < 128:
                     self.gram[self.page * 128 + self.col] = x
                     self.col += 1
-            self.dirty = True
+        elif b[:1] == b"\x00":  # a command stream
+            i = 1
+            while i < len(b):
+                c, args = b[i], b[i + 1:i + 1 + SSD1309_ARGS.get(b[i], 0)]
+                if 0xB0 <= c <= 0xB7:
+                    self.page = c & 7
+                elif c <= 0x0F:
+                    self.col = self.col & 0xF0 | c
+                elif c <= 0x17:
+                    self.col = self.col & 0x0F | (c & 0x0F) << 4
+                elif c in (0xAE, 0xAF):
+                    self.on = c == 0xAF
+                elif c == 0x81 and args:
+                    self.contrast = args[0]
+                i += 1 + len(args)
 
     def pixel(self, x, y):
         return self.gram[y // 8 * 128 + x] >> (y % 8) & 1
@@ -181,11 +202,17 @@ class SSD1309:
 # ── BQ27441 fuel gauge (v4) ─────────────────────────────────────────────────────────────────
 
 class BQ27441:
+    """What the firmware reads: SOC, voltage and the average current (>= 0 shows "charging")."""
+
     def __init__(self):
-        self.percent, self.ptr, self.control = 100, 0, 0
+        self.percent, self.usb, self.ptr, self.control = 100, False, 0, 0
 
     def mv(self):
         return 3350 + self.percent * 7.5
+
+    def current_ma(self):
+        """Charging on USB until full (then nothing flows), else the station's draw."""
+        return (300 if self.percent < 100 else 0) if self.usb else -60
 
     def write(self, b: bytes):
         self.ptr = b[0]
@@ -194,8 +221,8 @@ class BQ27441:
             self.control = {0x0001: 0x0421}.get(sub, 0)  # DEVICE_TYPE
 
     def read(self, n: int) -> bytes:
-        words = {0x00: self.control, 0x02: 2982, 0x04: int(self.mv()), 0x06: 0, 0x10: 0,
-                 0x1C: self.percent, 0x1E: self.percent}
+        words = {0x00: self.control, 0x02: 2982, 0x04: int(self.mv()), 0x06: 0,
+                 0x10: self.current_ma() & 0xFFFF, 0x1C: self.percent, 0x1E: self.percent}
         out = bytearray()
         for i in range(n):
             a = self.ptr + i
@@ -206,18 +233,58 @@ class BQ27441:
 # ── AXP2101 PMIC (v5) ───────────────────────────────────────────────────────────────────────
 
 class AXP2101:
-    """Register file with what the firmware reads: chip id, status (cell present, no USB),
-    the gauge's percent, the 14-bit ADCs. IRQ status (0x48..0x4A) is write-1-to-clear."""
+    """The PMIC as src/pmic_v5.rs sees it: chip id, power-on/off source (REG 20H/21H), status
+    (cell present, VBUS, charge state), the gauge's percent, the 14-bit ADCs (VBAT, TS, VBUS,
+    VSYS), IRQ enable (40H..42H) and status (48H..4AH, write 1 to clear), and the power-off bit
+    (REG 10H bit 0, sets `off`). The host moves `percent`, `usb` and the power key SW1
+    (`key`); each raises the IRQs the chip would. The IRQ line (open drain) is low while an
+    enabled IRQ is pending (`irq_low`). Not modelled: the cell itself (always present), sleep
+    mode (REG 26H), the 6 s key hold that powers it off without the firmware."""
+
+    KEY_RELEASE, KEY_PRESS, VBUS_REMOVE, VBUS_INSERT = 1 << 8, 1 << 9, 1 << 14, 1 << 15
+    CHARGE_START, CHARGE_DONE = 1 << 19, 1 << 20
+    PWRON_KEY, PWROFF_SOFTWARE = 0x01, 0x02  # REG 20H / 21H bits
 
     def __init__(self):
-        self.percent, self.ptr = 100, 0
+        self.percent, self.usb, self.ptr = 100, False, 0
         self.regs = bytearray(256)
-        self.regs[0x03] = 0x4A
-        self.regs[0x00] = 0x08  # battery present, VBUS absent
-        self.regs[0x01] = 0x45  # discharging, not charging
+        self.power_on(self.PWRON_KEY)
+
+    def power_on(self, source: int):
+        """Registers as after a power-on by `source` (REG 20H); REG 21H keeps the last off."""
+        last_off = self.regs[0x21]
+        self.regs = bytearray(256)
+        self.regs[0x03], self.regs[0x20], self.regs[0x21] = 0x4A, source, last_off
+        self.off = False
 
     def mv(self):
         return 3350 + self.percent * 7.5
+
+    def charging(self):
+        return self.usb and self.percent < 100
+
+    def irq(self, bits: int):
+        """Status bits are set whether or not the IRQ is enabled; only enabled ones pull IRQ low."""
+        for i in range(3):
+            self.regs[0x48 + i] |= bits >> 8 * i & 0xFF
+
+    def irq_low(self) -> bool:
+        return any(self.regs[0x48 + i] & self.regs[0x40 + i] for i in range(3))
+
+    def set_usb(self, on: bool):
+        if on != self.usb:
+            was_charging, self.usb = self.charging(), on
+            self.irq(self.VBUS_INSERT if on else self.VBUS_REMOVE)
+            if self.charging() and not was_charging:
+                self.irq(self.CHARGE_START)
+
+    def set_percent(self, percent: int):
+        was_charging, self.percent = self.charging(), percent
+        if self.usb and was_charging != self.charging():
+            self.irq(self.CHARGE_START if self.charging() else self.CHARGE_DONE)
+
+    def key(self, down: bool):
+        self.irq(self.KEY_PRESS if down else self.KEY_RELEASE)
 
     def adc(self, reg, value):
         self.regs[reg], self.regs[reg + 1] = int(value) >> 8 & 0x3F, int(value) & 0xFF
@@ -228,15 +295,23 @@ class AXP2101:
             r = (self.ptr + i) & 0xFF
             if 0x48 <= r <= 0x4A:
                 self.regs[r] &= ~v & 0xFF
-            else:
+            elif r == 0x10:
+                self.regs[r] = v & ~1  # bit 0 powers off, it does not stay set
+                if v & 1:
+                    self.off, self.regs[0x21] = True, self.PWROFF_SOFTWARE
+            elif r not in (0x00, 0x01, 0x03, 0x20, 0x21):  # read-only
                 self.regs[r] = v
 
     def read(self, n: int) -> bytes:
+        # STATUS1: battery present, VBUS good; STATUS2: current direction and charge state
+        # (charge 01 + CC, standby + done, discharge 10 + not charging)
+        self.regs[0x00] = 0x08 | (0x20 if self.usb else 0)
+        self.regs[0x01] = 0x22 if self.charging() else 0x04 if self.usb else 0x45
         self.regs[0xA4] = self.percent
         self.adc(0x34, self.mv())
         self.adc(0x36, 1000)  # TS 500 mV: 25 °C
-        self.adc(0x38, 0)
-        self.adc(0x3A, self.mv())
+        self.adc(0x38, 5000 if self.usb else 0)
+        self.adc(0x3A, 5000 if self.usb else self.mv())
         return bytes(self.regs[(self.ptr + i) & 0xFF] for i in range(n))
 
 
@@ -494,4 +569,32 @@ if __name__ == "__main__":
     pmic.regs[0x49] = 0x0C
     pmic.write(b"\x48\x00\x08\x00")
     assert pmic.regs[0x49] == 0x04
+    # USB in while not full: VBUS insert + charge start, the line low once they are enabled
+    pmic.write(b"\x48\xff\xff\xff")
+    pmic.set_usb(True)
+    assert not pmic.irq_low() and pmic.regs[0x49] == 0x80 and pmic.regs[0x4A] == 0x08
+    pmic.write(b"\x40\x00\x80\x08")
+    assert pmic.irq_low()
+    pmic.write(b"\x00")
+    assert pmic.read(2) == b"\x28\x22"
+    pmic.write(b"\x48\x00\x80\x08")
+    assert not pmic.irq_low()
+    pmic.set_percent(100)
+    assert pmic.regs[0x4A] == 0x10
+    pmic.write(b"\x10\x01")
+    assert pmic.off and pmic.regs[0x10] == 0 and pmic.regs[0x21] == 0x02
+    pmic.power_on(AXP2101.PWRON_KEY)
+    assert not pmic.off and pmic.regs[0x20] == 0x01 and pmic.regs[0x21] == 0x02
+    gauge = BQ27441()
+    gauge.write(b"\x10")
+    assert int.from_bytes(gauge.read(2), "little", signed=True) < 0
+    gauge.usb = True
+    gauge.percent = 50
+    assert int.from_bytes(gauge.read(2), "little", signed=True) > 0
+    oled = SSD1309()
+    oled.write(b"\x00\xae\xd5\x80\x81\x80\xb3\x05\x12")
+    assert not oled.on and oled.contrast == 0x80 and (oled.page, oled.col) == (3, 0x25)
+    oled.write(b"\x40\x01")
+    oled.write(b"\x00\xaf\x81\x10")
+    assert oled.on and oled.contrast == 0x10 and oled.gram[3 * 128 + 0x25] == 1
     print("devices self-check ok")

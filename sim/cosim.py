@@ -64,8 +64,9 @@ def mask(pins) -> int:
     return sum(1 << p for p in pins)
 
 
-def gpio_claim(drive=(), watch=()) -> bytes:
-    return sub(1, num(1, mask(drive)) + num(2, mask(watch)))
+def gpio_claim(drive=(), watch=(), pwm=()) -> bytes:
+    """`watch`: every edge (GpioLevel); `pwm`: the waveform a PWM block puts on it (PwmState)."""
+    return sub(1, num(1, mask(drive)) + num(2, mask(watch)) + num(3, mask(pwm)))
 
 
 def i2c_claim(addr: int, scl: int, sda: int) -> bytes:
@@ -82,6 +83,11 @@ def analog_claim(pin: int) -> bytes:
     return sub(5, num(1, pin))
 
 
+def en_claim() -> bytes:
+    """The chip's EN (CHIP_PU): while a consumer holds it low the chip is in reset, runs nothing."""
+    return sub(19, b"")
+
+
 # ── to the emulator ─────────────────────────────────────────────────────────────────────────
 
 def register(name: str, claims) -> bytes:
@@ -91,6 +97,11 @@ def register(name: str, claims) -> bytes:
 def gpio_drive(at_ns: int, pin: int, level: bool) -> bytes:
     """`pin` to `level` at emulated `at_ns` (one in the past applies at once)."""
     return num(1, at_ns) + sub(6, num(1, pin) + num(2, int(level)))
+
+
+def en_drive(at_ns: int, level: bool) -> bytes:
+    """EN low holds the chip in reset; letting go starts it as from power-on (a ChipReset)."""
+    return num(1, at_ns) + sub(34, num(1, int(level)))
 
 
 def analog_drive(pin: int, millivolts: int) -> bytes:

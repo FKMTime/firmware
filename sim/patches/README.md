@@ -12,6 +12,11 @@ esp-emu 1.1.0 sets the interrupt matrix status registers, so esp-hal's interrupt
 interrupts, the I2C, SPI DMA, UART and ADC drivers) runs unpatched. The board's devices need no
 patch either: they are on esp-emu's co-simulation bus (`sim/bus.py`).
 
+Both patches are still needed on the co-simulation bus (checked by building without each, esp-emu
+1.1.0): without the esp-hal one every I2C write fails with `AcknowledgeCheckFailed(Data)` (no
+MFRC522, gauge or OLED); without the esp-radio one a provisioning boot (`SIM_PROVISION=1`) hangs
+after "Starting wifimanager" until the watchdog resets the chip.
+
 `sim/run.sh` applies them itself: `apply.sh esp-hal-1.2.2` copies that crate from the cargo registry
 into `target/sim-patches/`, applies its patch (only again when the patch changed) and prints the
 path, which goes into `cargo build --config 'patch.crates-io.esp-hal.path="…"'`. A new esp-hal

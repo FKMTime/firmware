@@ -3,17 +3,20 @@
 [esp-emu](https://github.com/espressif/esp-emulator) (Espressif, 1.1.0) runs the real ESP32-C3
 image with Wi-Fi. The firmware runs its real drivers against the board's devices: `sim/bus.py` is
 the board on esp-emu's co-simulation bus (`--cosim-tcp`, framing in `sim/cosim.py`). It claims
-the pads the PCB wires (`SIM_HW=v3|v4|v5`, `--hw v3|v4|v5`; v4 is the default, v5 is v4 with the AXP2101), answers the I2C and SPI
-transactions, follows the pins it watches and drives the inputs on the emulated clock, around the
-device models of `sim/devices.py`:
+the pads the PCB wires (`SIM_HW=v3|v4|v5`, `--hw v3|v4|v5`; v4 is the default, v5 is v4 with the
+AXP2101 PMIC instead of the BQ27441 gauge), answers the I2C and SPI transactions, follows the pins
+it watches and drives the inputs on the emulated clock, around the device models of
+`sim/devices.py`:
 
 | Real device | Model on the host |
 |---|---|
-| v4 OLED (I2C 0x3C) | SSD1309 page-addressing GRAM, printed to the console (half blocks) when it changes |
+| v4/v5 OLED (I2C 0x3C) | SSD1309 page-addressing GRAM, display on/off, contrast (the firmware dims the idle screen) and the reset pin (GPIO7); printed to the console (half blocks) when it changes |
 | v3 LCD | 74HC595 chain decoded from the GPIO10/21/1 (data/clock/latch) edges, each at its emulated time → HD44780 on the second register (RS, E, DB4–7, backlight): 8-bit power-on state, 4-bit nibble pairing, DDRAM/CGRAM, entry mode/shift; a transfer starting within the busy time (37/41 µs, 1.52 ms for clear/home) is lost. Printed as a 16×2 box |
-| RFID | MFRC522 register model (v4: I2C 0x28, v3: SPI while the shift register's CS output is low) answering the real esp-hal-mfrc522 driver: REQA/anticollision/select/HLTA, MFAuthent against the card's sector trailer, MIFARE read/write. `card <uid>` holds a 1K card in the field for 3 s; what is written to a card stays on it |
-| Buttons | `btn <1-4> [ms]` (1 inspect, 2 delegate, 3 submit, 4 penalty). v4: GPIO0–3 high for `ms` of emulated time, from 5 ms after the command; v3: the matrix (shift register row × GPIO3), see below |
-| Battery | `bat <0-100>` (starts at 100). v4: BQ27441 on I2C 0x55; v5: AXP2101 on I2C 0x34 (cell present, no USB, IRQ line never asserted); v3: the divider's voltage on GPIO2 (ADC1 channel 2), read by esp-emu's ADC model (`bus.py` evens out its calibration curve) |
+| RFID | MFRC522 register model (v4/v5: I2C 0x28, v3: SPI while the shift register's CS output is low) answering the real esp-hal-mfrc522 driver: REQA/anticollision/select/HLTA, MFAuthent against the card's sector trailer, MIFARE read/write. `card <uid>` holds a 1K card in the field for 3 s of emulated time; what is written to a card stays on it |
+| Buttons | `btn <1-4> [ms]` (1 inspect, 2 delegate, 3 submit, 4 penalty). v4/v5: GPIO0–3 high for `ms` of emulated time, from 5 ms after the command; v3: the matrix (shift register row × GPIO3), see below. A press of a button that is still down on the emulated clock (sent faster than the emulator runs) starts 50 ms after it is let go |
+| Battery | `bat <0-100>` (starts at 100), `usb on\|off` (v4/v5, starts unplugged). v4: BQ27441 on I2C 0x55 (charge, voltage, average current: +300 mA charging on USB until full, 0 when full, −60 mA on the cell; the firmware shows "charging" from 0 up); v5: AXP2101, see below; v3: the divider's voltage on GPIO2 (ADC1 channel 2), read by esp-emu's ADC model (`bus.py` evens out its calibration curve) |
+| v5 PMIC | AXP2101 on I2C 0x34 with its IRQ line on GPIO5 and the power key SW1 (`sw1 [ms]`), see below |
+| Buzzer (v4/v5) | the LEDC waveform on GPIO4 (co-sim `PwmState`): `@buzzer on freq=<Hz> duty=<%>` / `@buzzer off` on the console |
 | Stackmat | the real UART1 driver; `sim/stackmat.py` plays the timer |
 | Wi-Fi setup | the host writes Wi-Fi + server url into the image's NVS partition (`bus.py nvs`, esp-nvs-partition-tool); the firmware also adds itself to the server (`auto_add`) |
 | BLE | starts (patched esp-radio), but esp-emu never answers its HCI commands: no BLE flows yet (see below) |
@@ -42,6 +45,42 @@ esp-radio (BLE bring-up behind the ESP-IDF names esp-emu intercepts), without to
 `target/sim-patches/`. Control port `127.0.0.1:5557` takes `reset` (flash kept). esp-emu's own
 log goes to `target/sim-<hw>.emu.log` (`firmware.emu.log` beside a monkey run's `firmware.log`).
 
+Tools: esp-emu and esp-nvs-partition-tool are taken from `PATH`, else `~/.local/bin` (the tool
+also from `~/projects/esp-nvs/target/debug`, or `SIM_NVS_TOOL`). micro-connector (`--mc` of
+`monkey.py` and `web.py`) defaults to `SIM_MC`, else a `micro-connector` checkout next to this
+one, else `~/projects/micro-connector`.
+
+## v5: AXP2101
+
+What `src/pmic_v5.rs` reads and drives, as a register model:
+
+| Firmware | Model |
+|---|---|
+| chip id, power-on/off source (REG 20H/21H, logged) | `0x4A`; on by the key (0x01), last off by software (0x02) after a power-off |
+| status (REG 00H/01H): cell present, VBUS good (the charging icon), charge state (logged) | cell always present; `usb on`: VBUS good and charging (CC) below 100 %, charge done at 100 %; `usb off`: discharging |
+| gauge (REG A4H), ADCs (VBAT, TS, VBUS, VSYS) | `bat`'s percent; VBAT on the same 3.35–4.1 V line as the BQ27441 model, TS 25 °C, VBUS/VSYS 5 V on USB |
+| IRQ enable/status (REG 40H–42H / 48H–4AH, write 1 to clear) and the IRQ line on GPIO5 | `usb` raises VBUS insert/remove and charge start, `bat` charge start/done, `sw1` key press/release; the line is low while an enabled one is pending, so the firmware reacts at once instead of at its 1 s poll |
+| power off (REG 10H bit 0): power key held 750 ms | every rail goes: the board holds the C3's EN low (co-sim `EnClaim`, the chip in reset), the OLED and MFRC522 lose their state; `@power off` |
+| power key SW1 | `sw1 [ms]` (default 150): presses while on are IRQs; while off, a press of at least 128 ms turns the PMIC on, EN is let go and the chip cold boots (`@power on`) |
+
+Not modelled: taking the cell out or putting it in (the firmware powers straight off after a
+cell insert without USB), the low-charge IRQs (the firmware leaves them off), the PMIC's sleep
+mode (`SOFT_OFF` is off), the 6 s hold that turns it off without the firmware. Power cycle
+(`web.py`'s button, the monkey's `power`) acts as SW1 off and on.
+
+esp-emu 1.1.0 runs the emulated clock unpaced while EN is low: it floods `ClockSync`, logs
+"tcp:1 is not reading; N frame(s) dropped" and keeps a core busy while the station is off, and the
+board needs up to a second to catch up after a power-on. While off, SW1 is timed on the host's
+clock.
+
+Known issue: about one v5 boot in ten, some firmware tasks stop being woken (the console task's
+10 ms timer, the websocket: `state` gets no answer, the server drops the station) while others
+run on (RFID polling, the PMIC loop, the OLED). It needs `pmic_task`'s
+`select(irq_pin.wait_for_falling_edge(), Timer::at(next))` on GPIO5, even with no edge ever on
+the line: with that line replaced by the timer alone, 60 boots in a row ran clean. Whether
+esp-emu's GPIO interrupt model or esp-hal/esp-rtos loses the wake-up is open (a real v5 would
+tell). `monkey.py` reports it as "no answer to `state`"; a power cycle gets the station back.
+
 ## Run
 
 ```sh
@@ -52,6 +91,7 @@ python3 sim/stackmat.py                           # terminal 3: start | stop | r
 ```
 
 `sim/run.sh` takes the device commands above; `state` and `wifi off|on` go to the firmware.
+`SIM_HW=v3|v5` picks the board; arguments after `sim/run.sh` go to esp-emu (e.g. `--timeout 60s`).
 `192.168.4.1` is this machine inside the emulator. Without `SIM_WS_URL` the firmware uses mDNS,
 which doesn't get answers through esp-emu's relay on macOS. Cards in micro-connector's `tests.json`:
 `69420` (competitor), `3004425529` (judge).
@@ -59,7 +99,7 @@ which doesn't get answers through esp-emu's relay on macOS. Cards in micro-conne
 ## v3 LCD
 
 `SIM_HW=v3 sim/run.sh` (or `--hw v3` for `web.py`/`monkey.py`). The host adds `lcd=<ms>` to
-`@state`: how long the emulated LCD has shown something else than lcd_v3's cache (0 = in sync);
+`@state`: how long (emulated) the LCD has shown something else than lcd_v3's cache (0 = in sync);
 `monkey.py` fails a run when that exceeds 4 s. Faults at the LCD model:
 
 | Command | Real-world fault |
@@ -76,12 +116,14 @@ heals.
 ## In a browser
 
 ```sh
-python3 sim/web.py            # builds, starts esp-emu + stackmat + micro-connector, serves :8000
+python3 sim/web.py [--hw v3|v4|v5]   # builds, starts esp-emu + stackmat + micro-connector, serves :8000
 ```
 
-http://127.0.0.1:8000 shows the OLED (or with `--hw v3` the 16×2 LCD) and has the four buttons (hold as long as on the device,
-keys 1–4), cards, the stackmat (space = start/stop, r = reset), battery, Wi-Fi off/on, server
-off/on, power cycle, the live state and the log. `--no-server` runs without micro-connector.
+http://127.0.0.1:8000 shows the OLED (dimmed and dark as the firmware sets it) or with `--hw v3`
+the 16×2 LCD, and has the four buttons (hold as long as on the device, keys 1–4), cards, the
+stackmat (space = start/stop, r = reset), battery, USB plugged in/out (v4/v5), the buzzer as a light
+(v4/v5), the power key SW1 (v5, key P: hold ¾ s = off, press = on), Wi-Fi off/on, server off/on,
+power cycle, the live state and the log. `--no-server` runs without micro-connector.
 
 ## Wi-Fi provisioning
 
@@ -118,7 +160,10 @@ does use the patched copy.
 it with a seeded, weighted random action list: button mashing, odd hold lengths around the real
 thresholds, several buttons at once, card spam in every phase (competitor, judge, multi-group,
 unknown), stackmat chaos (start/stop at wrong times, unplug, garbage bytes), battery changes,
-menu walks, server restarts and power cycles. Same seed ⇒ same actions. Replay files always run every step, including assertions after a long
+USB in/out (v4/v5), power key taps and holds that must turn the station off, then on again (v5),
+menu walks, server restarts and power cycles. Same seed ⇒ same actions. The gaps between actions,
+long presses and Wi-Fi outages are in the firmware's time, so a busy machine that runs the emulator
+slower than real time does not squeeze them (a step waits at most 3× as long in real time). Replay files always run every step, including assertions after a long
 delegate timeout; `--minutes` limits generated fuzz runs only.
 
 Every few actions it checks liveness (answers `state`, no unexpected reboot/panic, heap bound) and
@@ -149,8 +194,8 @@ applied and corrected, DNF hold, long/double submit, wrong button, scrolling pas
 delegate call, Wi-Fi blip, abandoned attempt, solve over the limit, lost answer to a solve) plus
 server restarts mid-group and a draining battery. Each step's effect is checked on the device.
 
-micro-connector's `e2e` binary plays FKMTime here (fake server included on `master`
-branch: `--mc <checkout>`): it keeps attempts by session id like FKMTime, refuses resends
+micro-connector's `e2e` binary plays FKMTime here (the fake FKMTime with its control socket:
+`--mc <checkout>`; an older `e2e`, the HIL runner, gets a warning): it keeps attempts by session id like FKMTime, refuses resends
 ("already entered"), ends a round at its cutoff ("No attempts left" + reset), DNFs at the time
 limit, and turns delegate calls into incidents. A seeded delegate answers each call after a few
 seconds (`--delegate-rate` multiplies the call rate): accept (cards confirm it), change time/penalty
