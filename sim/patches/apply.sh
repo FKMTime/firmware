@@ -2,7 +2,7 @@
 # Copies the exact crate version from the cargo registry into target/sim-patches/<name>-<ver>/ and
 # applies <name>-<ver>.patch from this folder. Idempotent: a crate is re-copied only when its patch
 # changed. Prints the patched path.
-#   sim/patches/apply.sh esp-hal-1.2.2
+#   sim/patches/apply.sh esp-hal-1.2.3
 set -eu
 HERE="$(cd "$(dirname "$0")" && pwd)"
 ROOT="$HERE/../.."
