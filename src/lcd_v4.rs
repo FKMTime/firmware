@@ -5,7 +5,9 @@ use crate::{
     utils::{
         error_log::{self, ErrorLogEntry, codes},
         oled_ui::{self as ui, Frame, Line64, QrData, TopBar},
-        screen::{Event, Live, Local, SIGN_RESULT_MS, Screen, next_event, screen},
+        screen::{
+            Event, Live, Local, SIGN_RESULT_MS, Screen, inspection_shown_ms, next_event, screen,
+        },
         shared_i2c::SharedI2C,
         ssd1309::Ssd1309,
     },
@@ -149,7 +151,7 @@ pub async fn lcd_task(
                 flush(&mut oled).await;
             }
             Event::InspectionFrame(start) => {
-                ui::digits(&mut oled.frame, start.elapsed().as_millis());
+                ui::digits(&mut oled.frame, inspection_shown_ms(start));
                 flush(&mut oled).await;
             }
             Event::Progress(p) => {
@@ -464,7 +466,7 @@ fn render(s: &View, f: &mut Frame, local: &Local) -> Live {
         }
         Screen::Inspection(start) => {
             ui::inspection_label(f, &get_translation(TranslationKey::INSPECTION));
-            ui::digits(f, start.elapsed().as_millis());
+            ui::digits(f, inspection_shown_ms(start));
             return Live::Inspection(start);
         }
         Screen::Timer => {

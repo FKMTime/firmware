@@ -446,6 +446,9 @@ async fn main(spawner: Spawner) {
         }
 
         power.tick();
+        global_state
+            .solve
+            .update(|s| s.end_overrun_inspection(Instant::now()));
         // the logger task can't hold the WifiManager, so it reads this copy
         WIFI_RSSI.store(
             wifi_res.rssi().unwrap_or(0),
