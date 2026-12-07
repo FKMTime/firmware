@@ -294,6 +294,34 @@ impl Solve {
         Some(end.saturating_duration_since(start).as_millis())
     }
 
+    /// Ends inspection at `end` as a DNF (no solve), like the judge's DNF hold.
+    pub fn dnf_inspection(&mut self, end: Instant) {
+        self.inspection_end = Some(end);
+        self.solve_time = Some(0);
+        self.penalty = Some(-1);
+        self.time_confirmed = true;
+        self.scene = match self.current_competitor {
+            Some(_) => Scene::Finished,
+            None => Scene::WaitingForCompetitor,
+        };
+    }
+
+    /// Inspection running at `now` for the DNF limit or longer: ends it as a DNF at exactly the
+    /// limit, so it never counts past it. Returns true if it did.
+    pub fn end_overrun_inspection(&mut self, now: Instant) -> bool {
+        let limit = Duration::from_millis(crate::consts::INSPECTION_TIME_DNF);
+        let deadline = match self.inspection_start {
+            Some(start) if self.inspection_running() && self.use_inspection() => start + limit,
+            _ => return false,
+        };
+        if now < deadline {
+            return false;
+        }
+        log::info!("Inspection over the limit: DNF");
+        self.dnf_inspection(deadline);
+        true
+    }
+
     pub fn to_saved(&self) -> Option<SavedGlobalState> {
         Some(SavedGlobalState {
             session_id: self.session_id.clone()?,

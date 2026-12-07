@@ -15,7 +15,8 @@ fn show_time(global_state: &GlobalState, ms: u64) {
 
 /// Inspection → timer for a solve that started at `started` (no-op if it already has a time).
 fn start_timer(s: &mut Solve, started: Instant) -> bool {
-    if s.scene > Scene::Inspection || s.solve_time.is_some() {
+    // a start past the inspection limit is a DNF the main loop hasn't recorded yet
+    if s.end_overrun_inspection(started) || s.scene > Scene::Inspection || s.solve_time.is_some() {
         return false;
     }
     if s.use_inspection() {

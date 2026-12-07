@@ -639,14 +639,7 @@ fn dnf(state: &GlobalState) -> bool {
 
     state.solve.update(|s| {
         if s.scene == Scene::Inspection {
-            s.inspection_end = Some(Instant::now());
-            s.solve_time = Some(0);
-            s.penalty = Some(-1);
-            s.time_confirmed = true;
-            s.scene = match s.current_competitor {
-                Some(_) => Scene::Finished,
-                None => Scene::WaitingForCompetitor,
-            };
+            s.dnf_inspection(Instant::now());
             true
         } else if s.scene == Scene::Finished && !s.time_confirmed {
             s.penalty = Some(if s.penalty == Some(-1) { 0 } else { -1 });

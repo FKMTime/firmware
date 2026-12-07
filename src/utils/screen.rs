@@ -2,13 +2,19 @@
 //! renderers (`lcd_v3`, `lcd_v4`) only draw it.
 
 use crate::{
-    consts::{INSPECTION_TIME_PLUS2, LCD_INSPECTION_FRAME_TIME},
+    consts::{INSPECTION_TIME_DNF, INSPECTION_TIME_PLUS2, LCD_INSPECTION_FRAME_TIME},
     state::{CHANGED, Cs, ErrorLogEntryStage, GlobalState, MenuScene, Scene, Solve, Status, Ui},
     translations::TranslationKey,
 };
 use embassy_futures::select::{Either3, select3};
 use embassy_sync::{signal::Signal, watch::Receiver};
 use embassy_time::{Duration, Instant, Timer};
+
+/// Inspection time to show for one started at `start`: never past the DNF limit, which the
+/// main loop turns into a DNF within a tick.
+pub fn inspection_shown_ms(start: Instant) -> u64 {
+    start.elapsed().as_millis().min(INSPECTION_TIME_DNF)
+}
 
 pub enum Screen<'a> {
     Error(&'a str),

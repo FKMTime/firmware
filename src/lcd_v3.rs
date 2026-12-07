@@ -6,7 +6,9 @@ use crate::{
     utils::{
         error_log::{self, ErrorLogEntry},
         lcd_text::{Align, LcdText},
-        screen::{Event, Live, Local, SIGN_RESULT_MS, Screen, next_event, screen},
+        screen::{
+            Event, Live, Local, SIGN_RESULT_MS, Screen, inspection_shown_ms, next_event, screen,
+        },
         text::time_str,
     },
 };
@@ -221,7 +223,7 @@ pub async fn lcd_task(
                 update(&lcd_shifter, &mut text, &mut lcd, &mut healed).await;
             }
             Event::InspectionFrame(start) => {
-                let elapsed = start.elapsed().as_millis();
+                let elapsed = inspection_shown_ms(start);
                 text.print(0, &time_str(elapsed), Align::Center, true);
                 update(&lcd_shifter, &mut text, &mut lcd, &mut healed).await;
             }
@@ -548,7 +550,7 @@ fn render(s: &View, text: &mut LcdText, local: &Local) -> Live {
             );
             text.print(
                 0,
-                &time_str(start.elapsed().as_millis()),
+                &time_str(inspection_shown_ms(start)),
                 Align::Center,
                 true,
             );
