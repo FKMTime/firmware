@@ -15,8 +15,13 @@ fn show_time(global_state: &GlobalState, ms: u64) {
 
 /// Inspection → timer for a solve that started at `started` (no-op if it already has a time).
 fn start_timer(s: &mut Solve, started: Instant) -> bool {
-    // a start past the inspection limit is a DNF the main loop hasn't recorded yet
-    if s.end_overrun_inspection(started) || s.scene > Scene::Inspection || s.solve_time.is_some() {
+    // a start past the inspection limit is a DNF the main loop hasn't recorded yet; card mode
+    // doesn't time
+    if s.end_overrun_inspection(started)
+        || s.scene > Scene::Inspection
+        || s.scene == Scene::CardAssign
+        || s.solve_time.is_some()
+    {
         return false;
     }
     if s.use_inspection() {
@@ -292,6 +297,11 @@ async fn time_end(time: u64, dnf: bool, global_state: &GlobalState) {
     let recorded = global_state.solve.update(|s| {
         let inspection_time = s.inspection_end.and(s.inspection_ms()).unwrap_or(0);
         log::info!("Timer stopped: {time}ms (inspection: {inspection_time}ms)");
+
+        // card mode never started the timer: a stackmat stop there is no attempt
+        if s.scene == Scene::CardAssign {
+            return None;
+        }
 
         if s.solve_time.is_some() {
             if s.scene == Scene::Timer {

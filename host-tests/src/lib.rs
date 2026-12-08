@@ -618,3 +618,96 @@ mod outgoing_json {
         }
     }
 }
+
+/// Card mode packets (SPEC-015): the exact JSON the server and the station exchange.
+#[cfg(test)]
+mod card_mode_packets {
+    use crate::structs::{AssignCardResponsePacket, FromPacket, TimerPacket, TimerPacketInner};
+    use serde_json::{Value, from_str, to_string};
+
+    const MODE: &str = r#"{"data":{"card_assign_mode":{"enabled":true,"line1":"Assign card to","line2":"Tobin Ashgrove","lease_s":90}}}"#;
+    const MODE_OFF: &str =
+        r#"{"data":{"card_assign_mode":{"enabled":false,"line1":"","line2":"","lease_s":0}}}"#;
+    const REQUEST: &str = r#"{"tag":7,"data":{"assign_card_request":{"card_id":3735928559,"signed":true,"sign_key":123}}}"#;
+    const RESPONSE: &str = r#"{"tag":7,"data":{"assign_card_response":{"line1":"Card assigned","line2":"Tobin Ashgrove"}}}"#;
+    const ERROR: &str = r#"{"tag":7,"data":{"api_error":{"error":"Card is not signed","should_reset_time":false}}}"#;
+
+    fn round_trip(json: &str) -> TimerPacket {
+        let p: TimerPacket = from_str(json).unwrap_or_else(|e| panic!("{json}: {e}"));
+        assert_eq!(
+            from_str::<Value>(&to_string(&p).unwrap()).unwrap(),
+            from_str::<Value>(json).unwrap(),
+            "round trip of {json}"
+        );
+        p
+    }
+
+    #[test]
+    fn card_assign_mode_parses() {
+        let TimerPacketInner::CardAssignMode {
+            enabled,
+            line1,
+            line2,
+            lease_s,
+        } = round_trip(MODE).data
+        else {
+            panic!()
+        };
+        assert!(enabled);
+        assert_eq!(
+            (line1.as_str(), line2.as_str(), lease_s),
+            ("Assign card to", "Tobin Ashgrove", 90)
+        );
+        assert!(round_trip(MODE).tag.is_none());
+
+        let TimerPacketInner::CardAssignMode { enabled, .. } = round_trip(MODE_OFF).data else {
+            panic!()
+        };
+        assert!(!enabled);
+    }
+
+    #[test]
+    fn assign_card_request_is_sent_as_the_contract_says() {
+        let p = TimerPacket {
+            tag: Some(7),
+            data: TimerPacketInner::AssignCardRequest {
+                card_id: 0xDEAD_BEEF,
+                signed: true,
+                sign_key: 123,
+            },
+        };
+        // the device serializes with serde-json-core
+        let mut buf = [0u8; 256];
+        let n = serde_json_core::to_slice(&p, &mut buf).unwrap();
+        assert_eq!(core::str::from_utf8(&buf[..n]).unwrap(), REQUEST);
+        round_trip(REQUEST);
+    }
+
+    #[test]
+    fn assign_card_answer_is_the_response_or_an_api_error() {
+        let ok = AssignCardResponsePacket::from_packet(round_trip(RESPONSE)).unwrap();
+        assert_eq!(
+            (ok.line1.as_str(), ok.line2.as_str()),
+            ("Card assigned", "Tobin Ashgrove")
+        );
+
+        let err = AssignCardResponsePacket::from_packet(round_trip(ERROR)).unwrap_err();
+        assert_eq!(err.error.as_str(), "Card is not signed");
+
+        // any other answer is not taken for a success
+        assert!(AssignCardResponsePacket::from_packet(round_trip(MODE)).is_err());
+    }
+
+    #[test]
+    fn long_lines_are_truncated_not_rejected() {
+        let long = "x".repeat(300);
+        let json = format!(
+            r#"{{"data":{{"card_assign_mode":{{"enabled":true,"line1":"{long}","line2":"b","lease_s":90}}}}}}"#
+        );
+        let p: TimerPacket = from_str(&json).unwrap();
+        let TimerPacketInner::CardAssignMode { line1, .. } = p.data else {
+            panic!()
+        };
+        assert_eq!(line1.len(), 64);
+    }
+}
