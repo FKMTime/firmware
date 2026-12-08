@@ -161,6 +161,9 @@ pub async fn stackmat_task(
     let mut parser = Parser::default();
     let mut tracker = Tracker::new(FRAME_RX_DELAY_US);
     let mut connected: Option<bool> = None;
+    // the running stackmat solve started in card mode: no attempt, even if card mode ends
+    // before it stops
+    let mut card_mode_run = false;
     let mut buf = [0u8; 16];
 
     loop {
@@ -223,9 +226,14 @@ pub async fn stackmat_task(
                     {
                         global_state.timer_stop_signal.reset();
                     }
+                    card_mode_run = global_state.solve.read(|s| s.scene == Scene::CardAssign);
                 }
+                Some(Event::Stop(_)) if card_mode_run => card_mode_run = false,
                 Some(Event::Stop(ms)) => time_end(ms, false, &global_state).await,
-                Some(Event::Reset) => global_state.solve.update(reset_from_timer),
+                Some(Event::Reset) => {
+                    card_mode_run = false;
+                    global_state.solve.update(reset_from_timer)
+                }
                 None => {}
             }
 

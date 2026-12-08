@@ -307,7 +307,10 @@ const ASSIGN_RESULT_MS: u64 = 2000;
 /// Card mode: asks the server to assign the tapped card, then shows its answer for a moment
 /// (the mode's own lines come back after it).
 async fn assign_card(global_state: &GlobalState, card_uid: u128, signed: bool) {
-    // safe to send twice: the server assigns the same card to the same person again
+    // sent again after a Wi-Fi drop, like a card lookup. The server does not recognise a copy of
+    // a request it already handled: if only the reply was lost, the copy is answered with an
+    // error (the station's person was cleared, or the card is now taken) although the card was
+    // assigned; the panel shows the real result
     let resp = crate::ws::request_resending::<AssignCardResponsePacket>(
         crate::structs::TimerPacketInner::AssignCardRequest {
             card_id: card_uid as u64,

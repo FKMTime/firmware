@@ -208,7 +208,8 @@ pub struct Solve {
     pub delegate_hold: Option<u8>,
     /// Stackmat stops the timer at the group's limit once; cleared after it fired.
     pub limit_armed: bool,
-    /// Set exactly while the scene is [`Scene::CardAssign`].
+    /// Set while in card mode; cleared when card mode is left or its lease ends (a scene change
+    /// outside card mode, e.g. an update starting, can leave it set until then).
     pub card_mode: Option<CardMode>,
 }
 
