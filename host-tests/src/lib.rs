@@ -29,10 +29,98 @@ pub mod live_header;
 pub mod live_send;
 #[path = "old_structs.rs"]
 pub mod old_structs;
+#[path = "../../src/utils/phone.rs"]
+pub mod phone;
 #[path = "../../src/structs.rs"]
 pub mod structs;
 #[path = "../../src/utils/trust.rs"]
 pub mod trust;
+
+#[cfg(test)]
+mod phone_tests {
+    use crate::phone::*;
+
+    /// `02`, then `01` to `20`: the first test vector of the phone-as-card README.
+    fn counting_key() -> [u8; PUBLIC_KEY_LEN] {
+        core::array::from_fn(|i| if i == 0 { 0x02 } else { i as u8 })
+    }
+
+    #[test]
+    fn phone_id_matches_the_app() {
+        assert_eq!(phone_id(&counting_key()), 0xCF8B_F8B2_8AB0_7BCE);
+        assert_eq!(phone_id(&counting_key()), 14955320433328552910);
+
+        let mut zeros = [0; PUBLIC_KEY_LEN];
+        zeros[0] = 0x02;
+        // the hash starts with 52, the top bit makes it D2
+        assert_eq!(phone_id(&zeros), 0xD23B_A5A7_EC93_62DB);
+        assert_eq!(phone_id(&zeros), 15148883912237998811);
+    }
+
+    #[test]
+    fn select_answers() {
+        assert_eq!(
+            SELECT,
+            [
+                0x00, 0xA4, 0x04, 0x00, 0x08, 0xF0, 0x46, 0x4B, 0x4D, 0x54, 0x49, 0x4D, 0x45, 0x00
+            ]
+        );
+
+        let mut v1 = vec![0x01, 0x00];
+        v1.extend_from_slice(&counting_key());
+        v1.extend_from_slice(&[0x90, 0x00]);
+        assert_eq!(v1.len(), 37);
+        assert_eq!(
+            parse_select(&v1),
+            SelectAnswer::V1 {
+                flags: 0,
+                public_key: counting_key()
+            }
+        );
+
+        assert_eq!(parse_select(&[0x6A, 0x82]), SelectAnswer::NotFound);
+        assert_eq!(parse_select(&[0x90, 0x00]), SelectAnswer::Other);
+        assert_eq!(parse_select(&[]), SelectAnswer::Other);
+        // another version, a short key, a failed status
+        v1[0] = 0x02;
+        assert_eq!(parse_select(&v1), SelectAnswer::Other);
+        v1[0] = 0x01;
+        assert_eq!(parse_select(&v1[1..]), SelectAnswer::Other);
+        let len = v1.len();
+        v1[len - 2] = 0x6F;
+        assert_eq!(parse_select(&v1), SelectAnswer::Other);
+    }
+
+    #[test]
+    fn sign_command_matches_the_app() {
+        let nonce = core::array::from_fn(|i| 0x10 + i as u8);
+        assert_eq!(
+            sign_command(0x2A, &nonce),
+            [
+                0x80, 0x53, 0x00, 0x00, 0x14, 0x00, 0x00, 0x00, 0x2A, 0x10, 0x11, 0x12, 0x13, 0x14,
+                0x15, 0x16, 0x17, 0x18, 0x19, 0x1A, 0x1B, 0x1C, 0x1D, 0x1E, 0x1F, 0x00
+            ]
+        );
+    }
+
+    #[test]
+    fn sign_answers() {
+        let mut answer: Vec<u8> = (0..64).collect();
+        answer.extend_from_slice(&[0x90, 0x00]);
+        let signature: [u8; SIGNATURE_LEN] = core::array::from_fn(|i| i as u8);
+        assert_eq!(parse_sign(&answer), Some(signature));
+
+        assert_eq!(parse_sign(&[0x69, 0x85]), None);
+        assert_eq!(parse_sign(&[0x67, 0x00]), None);
+        assert_eq!(parse_sign(&answer[1..]), None); // 63 bytes
+    }
+
+    #[test]
+    fn hex() {
+        assert_eq!(Hex(&[0x01, 0xAB, 0x00]).to_string(), "01AB00");
+        assert_eq!(Hex(&[]).to_string(), "");
+    }
+}
 
 #[cfg(test)]
 mod trust_tests {
@@ -531,15 +619,17 @@ mod tests {
         assert_eq!(volume(&json), Some(0));
         let n: new::TimerPacket = from_str(&json).unwrap();
         assert_eq!(
-            from_str::<Value>(&to_string(&n).unwrap()).unwrap()["data"]["device_settings"]
-                ["volume"],
+            from_str::<Value>(&to_string(&n).unwrap()).unwrap()["data"]["device_settings"]["volume"],
             0
         );
 
         assert_eq!(volume(&settings("")), None);
         // older firmware still reads settings that carry the field
         let o: old::TimerPacket = from_str(&json).unwrap();
-        assert!(matches!(o.data, old::TimerPacketInner::DeviceSettings { .. }));
+        assert!(matches!(
+            o.data,
+            old::TimerPacketInner::DeviceSettings { .. }
+        ));
     }
 }
 

@@ -1467,9 +1467,8 @@ dependencies = [
 
 [[package]]
 name = "esp-hal-mfrc522"
-version = "0.4.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9af6699634394c1dd59e1dff02669ded3274242475410265aca569267db90316"
+version = "0.4.1"
+source = "git+https://github.com/filipton/esp-hal-mfrc522?branch=iso-dep#4e594e9061219657abed6b91392ca1350e01c420"
 dependencies = [
  "embassy-time",
  "embedded-hal-async",
@@ -1885,6 +1884,7 @@ dependencies = [
  "serde",
  "serde-json-core",
  "serde_json",
+ "sha2",
  "static_cell",
  "trouble-host",
  "uuid",

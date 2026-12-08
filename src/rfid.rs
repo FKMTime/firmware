@@ -1,13 +1,14 @@
 use crate::{
-    consts::RFID_RETRY_INIT_MS,
+    consts::{PHONE_TAP_BUDGET_MS, RFID_RETRY_INIT_MS},
     state::{GlobalState, MenuScene, Scene, current_epoch},
     structs::{CardInfoResponsePacket, SolveConfirmPacket},
     translations::{TranslationKey, get_translation},
+    utils::phone::{self, Hex, SelectAnswer},
 };
 use core::fmt::Write;
 use embassy_futures::select::{Either, select};
 use embassy_time::{Duration, Instant, Timer};
-use esp_hal_mfrc522::{AntennaGain, Interface, Key, KeyType, Mfrc522, Uid};
+use esp_hal_mfrc522::{AntennaGain, Error, Interface, IsoDep, Key, KeyType, Mfrc522, Uid};
 
 #[cfg(feature = "v3")]
 use esp_hal::time::Rate;
@@ -156,18 +157,177 @@ pub async fn rfid_task(
 struct Card {
     uid: u128,
     selected: Option<Uid>,
+    /// A phone with the FKMTime app: `uid` is its phone id, and phones need no signing.
+    phone: bool,
 }
 
-/// The next scanned card from the reader.
+/// The next scanned card from the reader. A card that speaks ISO-DEP may be a phone with the
+/// FKMTime app, which gives its phone id instead of its (random) UID.
 async fn next_card<I: Interface>(mfrc522: &mut Mfrc522<I>) -> Option<Card> {
     if !matches!(mfrc522.is_new_card_present().await, Ok(true)) {
         return None;
     }
-    let selected = mfrc522.select().await.ok()?;
+    let start = Instant::now();
+    let mut selected = mfrc522.select().await.ok()?;
+    if selected.supports_iso_dep() {
+        log::info!(
+            "[PHONE] SAK {:#04X}: ISO-DEP, asking for the app",
+            selected.sak()
+        );
+        let tap = read_phone(mfrc522, start).await;
+        log::info!("[PHONE] select to done: {} ms", start.elapsed().as_millis());
+        match tap {
+            PhoneTap::Phone(id) => {
+                return Some(Card {
+                    uid: id.into(),
+                    selected: Some(selected),
+                    phone: true,
+                });
+            }
+            PhoneTap::Failed => return None,
+            // back in ISO 14443-3 like any card: its UID, and MIFARE Classic on cards that have
+            // it as well (SAK 0x28)
+            PhoneTap::NotPhone => selected = reselect(mfrc522).await.unwrap_or(selected),
+        }
+    }
     Some(Card {
         uid: selected.to_u128(),
         selected: Some(selected),
+        phone: false,
     })
+}
+
+/// What a card with ISO-DEP turned out to be.
+enum PhoneTap {
+    /// The FKMTime app signed: its phone id.
+    Phone(u64),
+    /// No ISO-DEP answer, or no FKMTime app: a card like any other.
+    NotPhone,
+    /// The app answered, then the exchange failed (phone moved away, timeout): no card.
+    Failed,
+}
+
+/// Asks an ISO-DEP card for the FKMTime app (SPEC-014): RATS, SELECT, SIGN, then S(DESELECT).
+/// Logs every step, so the signature can be checked offline.
+async fn read_phone<I: Interface>(mfrc522: &mut Mfrc522<I>, start: Instant) -> PhoneTap {
+    let deadline = start + Duration::from_millis(PHONE_TAP_BUDGET_MS);
+    let step = Instant::now();
+    let mut iso = match mfrc522.iso_dep().await {
+        Ok(iso) => iso,
+        Err(e) => {
+            log::info!(
+                "[PHONE] RATS failed after {} us: {e}",
+                step.elapsed().as_micros()
+            );
+            return PhoneTap::NotPhone;
+        }
+    };
+    let ats = iso.ats();
+    log::info!(
+        "[PHONE] ATS {} in {} us: FSCI {} (FSC {}), FWI {} (FWT {} us), SFGI {}",
+        Hex(ats.as_bytes()),
+        step.elapsed().as_micros(),
+        ats.fsci(),
+        ats.fsc(),
+        ats.fwi(),
+        ats.fwt().as_micros(),
+        ats.sfgi()
+    );
+
+    let tap = phone_exchange(&mut iso, deadline).await;
+    let step = Instant::now();
+    let deselect = iso.deselect().await;
+    log::info!(
+        "[PHONE] DESELECT {deselect:?} in {} us",
+        step.elapsed().as_micros()
+    );
+    tap
+}
+
+/// SELECT of the FKMTime app, then SIGN of a fresh nonce.
+async fn phone_exchange<I: Interface>(iso: &mut IsoDep<'_, I>, deadline: Instant) -> PhoneTap {
+    let mut answer = [0; 128];
+    let Ok(len) = apdu(iso, "SELECT", &phone::SELECT, &mut answer, deadline).await else {
+        return PhoneTap::NotPhone;
+    };
+    let public_key = match phone::parse_select(&answer[..len]) {
+        SelectAnswer::V1 { flags, public_key } => {
+            log::info!("[PHONE] FKMTime app v1, flags {flags:#04X}");
+            public_key
+        }
+        SelectAnswer::NotFound => {
+            log::info!("[PHONE] no FKMTime app (6A82), using the UID");
+            return PhoneTap::NotPhone;
+        }
+        SelectAnswer::Other => {
+            log::info!(
+                "[PHONE] SELECT answer {} isn't v1, using the UID",
+                Hex(&answer[..len])
+            );
+            return PhoneTap::NotPhone;
+        }
+    };
+
+    let mut nonce = [0; phone::NONCE_LEN];
+    _ = getrandom::fill(&mut nonce);
+    let station_id = crate::utils::get_efuse_u32();
+    let sign = phone::sign_command(station_id, &nonce);
+    let Ok(len) = apdu(iso, "SIGN", &sign, &mut answer, deadline).await else {
+        return PhoneTap::Failed;
+    };
+    let Some(signature) = phone::parse_sign(&answer[..len]) else {
+        log::warn!("[PHONE] SIGN refused: {}", Hex(&answer[..len]));
+        return PhoneTap::Failed;
+    };
+
+    let id = phone::phone_id(&public_key);
+    log::info!("[PHONE] phone id {id:#018X} = {id}");
+    log::info!("[PHONE] public key {}", Hex(&public_key));
+    log::info!(
+        "[PHONE] station id {station_id:#010X}, nonce {}",
+        Hex(&nonce)
+    );
+    log::info!("[PHONE] signature {}", Hex(&signature));
+    PhoneTap::Phone(id)
+}
+
+/// Sends one APDU within the tap's deadline, logging it, the answer and the time it took.
+async fn apdu<I: Interface>(
+    iso: &mut IsoDep<'_, I>,
+    name: &str,
+    command: &[u8],
+    answer: &mut [u8],
+    deadline: Instant,
+) -> Result<usize, Error> {
+    log::info!("[PHONE] -> {name} {}", Hex(command));
+    let step = Instant::now();
+    let left =
+        core::time::Duration::from_micros(deadline.saturating_duration_since(step).as_micros());
+    let res = iso.exchange(command, answer, left).await;
+    match res {
+        Ok(len) => log::info!(
+            "[PHONE] <- {} in {} us",
+            Hex(&answer[..len]),
+            step.elapsed().as_micros()
+        ),
+        Err(e) => log::warn!(
+            "[PHONE] {name} failed after {} us: {e}",
+            step.elapsed().as_micros()
+        ),
+    }
+    res
+}
+
+/// Wakes and selects the card again after an ISO-DEP attempt (S(DESELECT) halts it; a card that
+/// missed RATS may need a second WUPA).
+async fn reselect<I: Interface>(mfrc522: &mut Mfrc522<I>) -> Option<Uid> {
+    for _ in 0..2 {
+        if matches!(mfrc522.wakeup_a().await, Ok(_) | Err(Error::Collision)) {
+            return mfrc522.select().await.ok();
+        }
+    }
+    log::warn!("[PHONE] card didn't wake up again, keeping its first selection");
+    None
 }
 
 /// Re-initializes the reader until it answers (logs the failure once).
@@ -283,6 +443,7 @@ async fn handle_card<I: Interface>(
     global_state: &GlobalState,
 ) {
     let card_uid = card.uid;
+    let phone = card.phone;
     if let Some(card) = &card.selected {
         if !crate::state::SESSION.read(|s| s.trust_server) {
             log::error!("Skipping card scan. Server not trusted!");
@@ -294,6 +455,11 @@ async fn handle_card<I: Interface>(
         }
 
         let menu_scene = global_state.ui.read(|u| u.menu_scene);
+        if phone && matches!(menu_scene, Some(MenuScene::Signing | MenuScene::Unsigning)) {
+            log::info!("[PHONE] phones need no signing, skipping the sign/unsign scene");
+            _ = mfrc522.halt().await;
+            return;
+        }
         let sign_res = match menu_scene {
             Some(MenuScene::Signing) => Some(sign_card(mfrc522, card, card_uid).await),
             Some(MenuScene::Unsigning) => Some(unsign_card(mfrc522, card).await),
@@ -312,12 +478,14 @@ async fn handle_card<I: Interface>(
             return;
         }
 
-        if crate::state::SESSION.read(|s| s.secure_rfid)
-            && !is_card_secured(mfrc522, card, card_uid).await
-        {
-            _ = mfrc522.halt().await;
-            _ = mfrc522.stop_crypto1().await;
-            return;
+        if crate::state::SESSION.read(|s| s.secure_rfid) {
+            if phone {
+                log::info!("[PHONE] phones need no signing, skipping the secured card check");
+            } else if !is_card_secured(mfrc522, card, card_uid).await {
+                _ = mfrc522.halt().await;
+                _ = mfrc522.stop_crypto1().await;
+                return;
+            }
         }
     }
 

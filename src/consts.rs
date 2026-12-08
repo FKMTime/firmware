@@ -19,6 +19,8 @@ pub const SCROLL_TICK_MS: u64 = 500;
 pub const LCD_INSPECTION_FRAME_TIME: u64 = 1000 / 30;
 
 pub const RFID_RETRY_INIT_MS: u64 = 1500;
+/// A phone tap (RATS, SELECT, SIGN) gives up this long after the card was selected.
+pub const PHONE_TAP_BUDGET_MS: u64 = 500;
 pub const WS_RETRY_MS: u64 = 1000;
 /// A request waits this long across reconnects (a Wi-Fi drop lasts 10-25 s).
 pub const WS_RESEND_TIMEOUT_MS: u64 = 30_000;
