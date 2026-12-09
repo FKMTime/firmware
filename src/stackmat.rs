@@ -210,18 +210,14 @@ pub async fn stackmat_task(
                 crate::qa::send_qa_resp(crate::qa::QaSignal::StackmatConnected);
             }
 
-            if !card_mode_run
-                && let Some(limit) = global_state.solve.read(Solve::time_limit)
-                && frame.1 > limit
-            {
-                show_time(&global_state, frame.1);
-                time_end(limit, true, &global_state).await;
-                tracker.end_solve();
-                global_state.solve.write(|s| s.limit_armed = false);
-                continue;
-            }
-
-            match tracker.frame(at, frame) {
+            let attempt = global_state.solve.read(attempt_of);
+            match tracker.attempt_frame(at, frame, attempt) {
+                Some(Event::OverLimit(limit)) => {
+                    show_time(&global_state, frame.1);
+                    time_end(limit, true, &global_state).await;
+                    global_state.solve.write(|s| s.limit_armed = false);
+                    continue;
+                }
                 Some(Event::Start { at }) => {
                     let (started, card_mode) = global_state.solve.update(|s| {
                         let started = start_timer(s, Instant::from_micros(at));
@@ -253,16 +249,18 @@ pub async fn stackmat_task(
         // card-mode run counts as lost, so the stackmat shows as disconnected
         if let Some(ms) = tracker.running_ms(now).filter(|_| !card_mode_run) {
             connected = Some(false);
-            if let Some(limit) = global_state.solve.read(Solve::time_limit)
-                && ms > limit
-            {
+            let attempt = global_state.solve.read(attempt_of);
+            if let Some(limit) = attempt.over_limit(ms) {
                 show_time(&global_state, limit);
                 time_end(limit, true, &global_state).await;
                 tracker.end_solve();
             } else {
                 show_time(&global_state, ms);
+                // a stop signal left over from a reset hold isn't this attempt's stop
                 if global_state.timer_stop_signal.try_take().is_some() {
-                    time_end(ms, false, &global_state).await;
+                    if attempt.timing {
+                        time_end(ms, false, &global_state).await;
+                    }
                     tracker.end_solve();
                 }
             }
@@ -281,6 +279,15 @@ pub async fn stackmat_task(
                 }
             });
         }
+    }
+}
+
+/// The attempt as the stackmat sees it: a run counts for it only while the station times it.
+#[cfg(not(feature = "timer-func"))]
+fn attempt_of(s: &Solve) -> crate::utils::stackmat::Attempt {
+    crate::utils::stackmat::Attempt {
+        timing: s.timer_running(),
+        limit: s.time_limit(),
     }
 }
 
