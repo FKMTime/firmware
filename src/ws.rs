@@ -812,6 +812,27 @@ async fn handle_packet(
                 .ui
                 .update(|u| u.custom_message = Some((line1.clone(), line2.clone())));
         }
+        TimerPacketInner::CardAssignMode {
+            enabled: true,
+            line1,
+            line2,
+            lease_s,
+        } => {
+            // it takes over the station's card reader (and signs cards with it)
+            if !crate::state::SESSION.read(|s| s.trust_server) {
+                return Ok(());
+            }
+            let lease_end = Instant::now() + Duration::from_secs(u64::from(*lease_s));
+            let entered = global_state
+                .solve
+                .update(|s| s.enter_card_mode(line1.clone(), line2.clone(), lease_end));
+            if !entered {
+                log::warn!("Card mode refused: an attempt is in progress");
+            }
+        }
+        TimerPacketInner::CardAssignMode { enabled: false, .. } => {
+            global_state.solve.update(|s| s.leave_card_mode());
+        }
         TimerPacketInner::EpochTime { current_epoch } => crate::state::set_epoch(*current_epoch),
         TimerPacketInner::StartUpdate {
             version,

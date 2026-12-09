@@ -47,6 +47,8 @@ pub enum Screen<'a> {
     /// selected group name (empty if the selection is out of range)
     GroupSelect(&'a str),
     WaitingForCompetitor(Option<u64>),
+    /// card mode: the server's two lines
+    CardAssign(&'a str, &'a str),
     CompetitorInfo,
     Inspection(Instant),
     Timer,
@@ -102,7 +104,8 @@ pub fn screen<'a>(s: &'a Solve, ui: &'a Ui, status: &Status) -> Screen<'a> {
         None => {}
     }
 
-    if s.scene.can_be_lcd_overwritten() {
+    let card_mode = s.scene == Scene::CardAssign;
+    if s.scene.can_be_lcd_overwritten() || card_mode {
         if status.server_connected == Some(false) {
             return if status.wifi_connected == Some(false) {
                 Screen::WifiLost
@@ -113,7 +116,8 @@ pub fn screen<'a>(s: &'a Solve, ui: &'a Ui, status: &Status) -> Screen<'a> {
         if status.device_added == Some(false) {
             return Screen::DeviceNotAdded;
         }
-        if status.stackmat_connected == Some(false) {
+        // card mode doesn't time, so it needs no stackmat
+        if status.stackmat_connected == Some(false) && !card_mode {
             return Screen::StackmatLost;
         }
     }
@@ -131,6 +135,10 @@ pub fn screen<'a>(s: &'a Solve, ui: &'a Ui, status: &Status) -> Screen<'a> {
                 .get(s.group_selected_idx)
                 .map_or("", |g| g.name.as_str()),
         ),
+        Scene::CardAssign => match s.card_mode {
+            Some(ref m) => Screen::CardAssign(&m.line1, &m.line2),
+            None => Screen::WaitingForCompetitor(None),
+        },
         Scene::WaitingForCompetitor => Screen::WaitingForCompetitor(s.solve_time),
         Scene::CompetitorInfo => Screen::CompetitorInfo,
         Scene::Inspection => Screen::Inspection(s.inspection_start.unwrap_or_else(Instant::now)),

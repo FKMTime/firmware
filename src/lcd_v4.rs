@@ -313,7 +313,7 @@ fn render(s: &View, f: &mut Frame, local: &Local) -> Live {
             f,
             &two_lines(&get_translation(TranslationKey::ERROR_HEADER), error),
         ),
-        Screen::Custom(l1, l2) => ui::text_main(f, &two_lines(l1, l2)),
+        Screen::Custom(l1, l2) | Screen::CardAssign(l1, l2) => ui::text_main(f, &two_lines(l1, l2)),
         Screen::Sending => ui::text_main(
             f,
             &tr_lines(

@@ -1,7 +1,7 @@
 use crate::{
     consts::RFID_RETRY_INIT_MS,
     state::{GlobalState, MenuScene, Scene, current_epoch},
-    structs::{CardInfoResponsePacket, SolveConfirmPacket},
+    structs::{AssignCardResponsePacket, CardInfoResponsePacket, SolveConfirmPacket},
     translations::{TranslationKey, get_translation},
 };
 use core::fmt::Write;
@@ -277,6 +277,71 @@ async fn is_card_secured<I: Interface>(
     }
 }
 
+/// Card mode with secure RFID: signs the card like the Signing menu does. A card already signed
+/// with this competition's key counts as signed too. Returns whether the card is signed now.
+async fn sign_for_assignment<I: Interface>(
+    mfrc522: &mut Mfrc522<I>,
+    card: &Uid,
+    card_uid: u128,
+) -> bool {
+    let Err(e) = sign_card(mfrc522, card, card_uid).await else {
+        return true;
+    };
+    log::warn!("[RFID] card mode sign: {e}");
+
+    // a failed authentication leaves the card idle: wake and select it again to check whether
+    // it already carries our signature
+    _ = mfrc522.stop_crypto1().await;
+    if mfrc522.wakeup_a().await.is_err() {
+        return false;
+    }
+    match mfrc522.select().await {
+        Ok(uid) if uid.to_u128() == card_uid => is_card_secured(mfrc522, &uid, card_uid).await,
+        _ => false,
+    }
+}
+
+/// How long the answer to a card tapped in card mode stays on screen.
+const ASSIGN_RESULT_MS: u64 = 2000;
+
+/// Card mode: asks the server to assign the tapped card, then shows its answer for a moment
+/// (the mode's own lines come back after it).
+async fn assign_card(global_state: &GlobalState, card_uid: u128, signed: bool) {
+    // sent again after a Wi-Fi drop, like a card lookup. The server does not recognise a copy of
+    // a request it already handled: if only the reply was lost, the copy is answered with an
+    // error (the station's person was cleared, or the card is now taken) although the card was
+    // assigned; the panel shows the real result
+    let resp = crate::ws::request_resending::<AssignCardResponsePacket>(
+        crate::structs::TimerPacketInner::AssignCardRequest {
+            card_id: card_uid as u64,
+            signed,
+            sign_key: crate::state::SETTINGS.read(|s| s.sign_key),
+        },
+        Duration::from_millis(crate::consts::WS_RESEND_TIMEOUT_MS),
+    )
+    .await;
+
+    match resp {
+        Ok(resp) => {
+            show_message(global_state, (resp.line1, resp.line2), ASSIGN_RESULT_MS).await;
+        }
+        Err(e) => {
+            log::error!("Card assignment error: {:?}", e.error);
+            let error = e.error;
+            global_state
+                .ui
+                .update(|u| u.error_text = Some(error.clone()));
+            Timer::after_millis(ASSIGN_RESULT_MS).await;
+            // unless something else replaced (or dismissed) it meanwhile
+            global_state.ui.update(|u| {
+                if u.error_text.as_ref() == Some(&error) {
+                    u.error_text = None;
+                }
+            });
+        }
+    }
+}
+
 async fn handle_card<I: Interface>(
     mfrc522: &mut Mfrc522<I>,
     card: &Card,
@@ -309,6 +374,15 @@ async fn handle_card<I: Interface>(
             crate::state::notify();
             _ = mfrc522.halt().await;
             _ = mfrc522.stop_crypto1().await;
+            return;
+        }
+
+        if global_state.solve.read(|s| s.scene == Scene::CardAssign) {
+            let signed = !crate::state::SESSION.read(|s| s.secure_rfid)
+                || sign_for_assignment(mfrc522, card, card_uid).await;
+            _ = mfrc522.halt().await;
+            _ = mfrc522.stop_crypto1().await;
+            assign_card(global_state, card_uid, signed).await;
             return;
         }
 

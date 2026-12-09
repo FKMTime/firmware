@@ -15,8 +15,13 @@ fn show_time(global_state: &GlobalState, ms: u64) {
 
 /// Inspection → timer for a solve that started at `started` (no-op if it already has a time).
 fn start_timer(s: &mut Solve, started: Instant) -> bool {
-    // a start past the inspection limit is a DNF the main loop hasn't recorded yet
-    if s.end_overrun_inspection(started) || s.scene > Scene::Inspection || s.solve_time.is_some() {
+    // a start past the inspection limit is a DNF the main loop hasn't recorded yet; card mode
+    // doesn't time
+    if s.end_overrun_inspection(started)
+        || s.scene > Scene::Inspection
+        || s.scene == Scene::CardAssign
+        || s.solve_time.is_some()
+    {
         return false;
     }
     if s.use_inspection() {
@@ -156,13 +161,18 @@ pub async fn stackmat_task(
     let mut parser = Parser::default();
     let mut tracker = Tracker::new(FRAME_RX_DELAY_US);
     let mut connected: Option<bool> = None;
+    // the running stackmat solve started in card mode: no attempt (no stop, limit or button stop
+    // records it), even if card mode ends before it stops
+    let mut card_mode_run = false;
     let mut buf = [0u8; 16];
 
     loop {
         heartbeat(TaskId::Stackmat);
         let sleeping = crate::power::is_sleeping();
         let now = Instant::now().as_micros();
-        let extrapolating = connected == Some(false) && tracker.running_ms(now).is_some();
+        // a card-mode run is never timed, so it isn't kept going without frames either
+        let extrapolating =
+            connected == Some(false) && !card_mode_run && tracker.running_ms(now).is_some();
         let wait = match (sleeping, extrapolating) {
             (true, _) => 500,
             (_, true) => 1000 / 30,
@@ -200,7 +210,8 @@ pub async fn stackmat_task(
                 crate::qa::send_qa_resp(crate::qa::QaSignal::StackmatConnected);
             }
 
-            if let Some(limit) = global_state.solve.read(Solve::time_limit)
+            if !card_mode_run
+                && let Some(limit) = global_state.solve.read(Solve::time_limit)
                 && frame.1 > limit
             {
                 show_time(&global_state, frame.1);
@@ -212,15 +223,21 @@ pub async fn stackmat_task(
 
             match tracker.frame(at, frame) {
                 Some(Event::Start { at }) => {
-                    if global_state
-                        .solve
-                        .update(|s| start_timer(s, Instant::from_micros(at)))
-                    {
+                    let (started, card_mode) = global_state.solve.update(|s| {
+                        let started = start_timer(s, Instant::from_micros(at));
+                        (started, s.scene == Scene::CardAssign)
+                    });
+                    if started {
                         global_state.timer_stop_signal.reset();
                     }
+                    card_mode_run = card_mode;
                 }
+                Some(Event::Stop(_)) if card_mode_run => card_mode_run = false,
                 Some(Event::Stop(ms)) => time_end(ms, false, &global_state).await,
-                Some(Event::Reset) => global_state.solve.update(reset_from_timer),
+                Some(Event::Reset) => {
+                    card_mode_run = false;
+                    global_state.solve.update(reset_from_timer)
+                }
                 None => {}
             }
 
@@ -232,8 +249,9 @@ pub async fn stackmat_task(
             continue;
         }
 
-        // no valid frame for a while: a running solve keeps going (button can stop it)
-        if let Some(ms) = tracker.running_ms(now) {
+        // no valid frame for a while: a running solve keeps going (button can stop it); a
+        // card-mode run counts as lost, so the stackmat shows as disconnected
+        if let Some(ms) = tracker.running_ms(now).filter(|_| !card_mode_run) {
             connected = Some(false);
             if let Some(limit) = global_state.solve.read(Solve::time_limit)
                 && ms > limit
@@ -292,6 +310,11 @@ async fn time_end(time: u64, dnf: bool, global_state: &GlobalState) {
     let recorded = global_state.solve.update(|s| {
         let inspection_time = s.inspection_end.and(s.inspection_ms()).unwrap_or(0);
         log::info!("Timer stopped: {time}ms (inspection: {inspection_time}ms)");
+
+        // card mode never started the timer: a stackmat stop there is no attempt
+        if s.scene == Scene::CardAssign {
+            return None;
+        }
 
         if s.solve_time.is_some() {
             if s.scene == Scene::Timer {
