@@ -161,8 +161,8 @@ pub async fn stackmat_task(
     let mut parser = Parser::default();
     let mut tracker = Tracker::new(FRAME_RX_DELAY_US);
     let mut connected: Option<bool> = None;
-    // the running stackmat solve started in card mode: no attempt, even if card mode ends
-    // before it stops
+    // the running stackmat solve started in card mode: no attempt (no stop, limit or button stop
+    // records it), even if card mode ends before it stops
     let mut card_mode_run = false;
     let mut buf = [0u8; 16];
 
@@ -208,7 +208,8 @@ pub async fn stackmat_task(
                 crate::qa::send_qa_resp(crate::qa::QaSignal::StackmatConnected);
             }
 
-            if let Some(limit) = global_state.solve.read(Solve::time_limit)
+            if !card_mode_run
+                && let Some(limit) = global_state.solve.read(Solve::time_limit)
                 && frame.1 > limit
             {
                 show_time(&global_state, frame.1);
@@ -220,13 +221,14 @@ pub async fn stackmat_task(
 
             match tracker.frame(at, frame) {
                 Some(Event::Start { at }) => {
-                    if global_state
-                        .solve
-                        .update(|s| start_timer(s, Instant::from_micros(at)))
-                    {
+                    let (started, card_mode) = global_state.solve.update(|s| {
+                        let started = start_timer(s, Instant::from_micros(at));
+                        (started, s.scene == Scene::CardAssign)
+                    });
+                    if started {
                         global_state.timer_stop_signal.reset();
                     }
-                    card_mode_run = global_state.solve.read(|s| s.scene == Scene::CardAssign);
+                    card_mode_run = card_mode;
                 }
                 Some(Event::Stop(_)) if card_mode_run => card_mode_run = false,
                 Some(Event::Stop(ms)) => time_end(ms, false, &global_state).await,
@@ -248,7 +250,9 @@ pub async fn stackmat_task(
         // no valid frame for a while: a running solve keeps going (button can stop it)
         if let Some(ms) = tracker.running_ms(now) {
             connected = Some(false);
-            if let Some(limit) = global_state.solve.read(Solve::time_limit)
+            if card_mode_run {
+                show_time(&global_state, ms);
+            } else if let Some(limit) = global_state.solve.read(Solve::time_limit)
                 && ms > limit
             {
                 show_time(&global_state, limit);
