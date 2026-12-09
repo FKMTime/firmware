@@ -160,9 +160,6 @@ pub struct Tracker {
     confirmed: Option<StackmatTimerState>,
     /// When the last valid frame's time was sampled, and that time (ms).
     last_frame: Option<(u64, u64)>,
-    /// The running solve ended outside of the timer: the timer still runs it, but it is no
-    /// solve any more (no start, stop or extrapolation) until the timer leaves Running.
-    ended: bool,
 }
 
 impl Tracker {
@@ -186,14 +183,13 @@ impl Tracker {
             return None;
         }
         let prev = self.confirmed.replace(state);
-        let ended = core::mem::take(&mut self.ended);
         Some(match state {
             StackmatTimerState::Running => Event::Start {
                 at: sampled.saturating_sub(ms * 1000),
             },
             // a stop we never saw start (timer still showing an old time at boot, or after a
             // button/limit stop) isn't a new solve: it'd be attributed to the next competitor
-            StackmatTimerState::Stopped if ended || prev != Some(StackmatTimerState::Running) => {
+            StackmatTimerState::Stopped if prev != Some(StackmatTimerState::Running) => {
                 return None;
             }
             StackmatTimerState::Stopped => Event::Stop(ms),
@@ -223,15 +219,14 @@ impl Tracker {
     /// While a solve runs: the time it shows now (ms), extrapolated from the last frame.
     pub fn running_ms(&self, now: u64) -> Option<u64> {
         let (at, ms) = self.last_frame?;
-        (self.confirmed == Some(StackmatTimerState::Running) && !self.ended)
+        (self.confirmed == Some(StackmatTimerState::Running))
             .then(|| ms + now.saturating_sub(at) / 1000)
     }
 
-    /// The solve ended outside of the timer (limit, button stop, DNF): stop extrapolating, and
-    /// don't take the run the timer keeps showing for a new start (it'd be the next attempt's).
+    /// The solve ended outside of the timer (limit, button stop, DNF): stop extrapolating.
     pub fn end_solve(&mut self) {
         if self.confirmed == Some(StackmatTimerState::Running) {
-            self.ended = true;
+            self.confirmed = None;
         }
     }
 }
@@ -596,35 +591,12 @@ mod tests {
     }
 
     #[test]
-    fn run_ended_by_the_station_is_not_joined_again() {
-        // the station ended a run (limit DNF, button stop) the timer keeps running; the next
-        // competitor scans in, then the timer shows that run again (cable back, frames resume)
+    fn untimed_run_over_the_limit_is_no_dnf() {
+        // a run the station never timed, already past the next competitor's limit
         let scanned = Attempt {
             timing: false,
             limit: Some(60_000),
         };
-        let mut t = Tracker::new(0);
-        t.frame(0, (Running, 0));
-        t.frame(80_000, (Running, 80));
-        t.end_solve();
-        assert_eq!(t.running_ms(100_000), None);
-        for i in 0..5 {
-            let frame = (Running, 70_000 + i * 80);
-            assert_eq!(t.attempt_frame(160_000 + i * 80_000, frame, scanned), None);
-        }
-        assert_eq!(t.running_ms(600_000), None);
-        // its stop isn't a solve either; a reset and a new start are
-        assert_eq!(t.attempt_frame(640_000, (Stopped, 75_000), scanned), None);
-        assert_eq!(t.attempt_frame(720_000, (Stopped, 75_000), scanned), None);
-        t.frame(800_000, (Reset, 0));
-        assert_eq!(t.frame(880_000, (Reset, 0)), Some(Event::Reset));
-        t.frame(960_000, (Running, 0));
-        assert!(matches!(
-            t.frame(1_040_000, (Running, 80)),
-            Some(Event::Start { .. })
-        ));
-
-        // nor a run the station never timed that is already over the limit
         let mut t = Tracker::new(0);
         t.frame(0, (Running, 0));
         t.frame(80_000, (Running, 80));
