@@ -249,14 +249,18 @@ pub async fn stackmat_task(
         // card-mode run counts as lost, so the stackmat shows as disconnected
         if let Some(ms) = tracker.running_ms(now).filter(|_| !card_mode_run) {
             connected = Some(false);
-            if let Some(limit) = global_state.solve.read(attempt_of).over_limit(ms) {
+            let attempt = global_state.solve.read(attempt_of);
+            if let Some(limit) = attempt.over_limit(ms) {
                 show_time(&global_state, limit);
                 time_end(limit, true, &global_state).await;
                 tracker.end_solve();
             } else {
                 show_time(&global_state, ms);
+                // a stop signal left over from a reset hold isn't this attempt's stop
                 if global_state.timer_stop_signal.try_take().is_some() {
-                    time_end(ms, false, &global_state).await;
+                    if attempt.timing {
+                        time_end(ms, false, &global_state).await;
+                    }
                     tracker.end_solve();
                 }
             }
