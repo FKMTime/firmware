@@ -170,7 +170,9 @@ pub async fn stackmat_task(
         heartbeat(TaskId::Stackmat);
         let sleeping = crate::power::is_sleeping();
         let now = Instant::now().as_micros();
-        let extrapolating = connected == Some(false) && tracker.running_ms(now).is_some();
+        // a card-mode run is never timed, so it isn't kept going without frames either
+        let extrapolating =
+            connected == Some(false) && !card_mode_run && tracker.running_ms(now).is_some();
         let wait = match (sleeping, extrapolating) {
             (true, _) => 500,
             (_, true) => 1000 / 30,
@@ -247,12 +249,11 @@ pub async fn stackmat_task(
             continue;
         }
 
-        // no valid frame for a while: a running solve keeps going (button can stop it)
-        if let Some(ms) = tracker.running_ms(now) {
+        // no valid frame for a while: a running solve keeps going (button can stop it); a
+        // card-mode run counts as lost, so the stackmat shows as disconnected
+        if let Some(ms) = tracker.running_ms(now).filter(|_| !card_mode_run) {
             connected = Some(false);
-            if card_mode_run {
-                show_time(&global_state, ms);
-            } else if let Some(limit) = global_state.solve.read(Solve::time_limit)
+            if let Some(limit) = global_state.solve.read(Solve::time_limit)
                 && ms > limit
             {
                 show_time(&global_state, limit);
