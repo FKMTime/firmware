@@ -1,0 +1,173 @@
+name: Dependabot auto-merge
+
+# Merges a Dependabot PR once every check on it has passed, if the update is a
+# minor or patch bump and every version it brings in is at least a week old.
+# Majors, younger releases, and anything we can't classify, wait for a human.
+# A grouped PR reports its largest bump, so a group with one major in it waits.
+#
+# The esp-rs group (esp-hal, esp-radio, embassy and the crates built on them)
+# always waits for a human too: CI only proves it compiles, and a HAL update
+# needs a check on a real station. vendor/esp-storage patches one of them, and
+# a bump that leaves the patch unused still compiles.
+#
+# master has no branch protection, so this job waits for the checks (Rust
+# Checks) itself, then merges. Releases are cut from tags, so nothing is
+# dispatched after a merge.
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+
+permissions: {}
+
+# A rebase pushes a new head; the old wait is worthless after that
+concurrency:
+  group: dependabot-auto-merge-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  auto_merge:
+    name: Auto-merge
+    # github.actor, not only the PR author: if a person pushes to a Dependabot
+    # branch, their commit must not ride through on Dependabot's say-so
+    if: github.event.pull_request.user.login == 'dependabot[bot]' && github.actor == 'dependabot[bot]'
+    # A one-job runner on a trusted box when the repository variable
+    # CI_TRUSTED_RUNS_ON is set, GitHub's runner otherwise (free on a public
+    # repo). Never the CI runner itself: this job holds a token that can write
+    # to master, and CI's runner runs any branch's dependencies.
+    runs-on: ${{ vars.CI_TRUSTED_RUNS_ON && fromJSON(vars.CI_TRUSTED_RUNS_ON) || 'ubuntu-latest' }}
+    timeout-minutes: 60
+    permissions:
+      contents: write
+      pull-requests: write
+      checks: read
+      statuses: read
+      actions: write
+    steps:
+      - name: Read update metadata
+        id: meta
+        uses: dependabot/fetch-metadata@25dd0e34f4fe68f24cc83900b1fe3fe149efef98 # v3.1.0
+
+      - name: Skip majors
+        if: steps.meta.outputs.update-type != 'version-update:semver-minor' && steps.meta.outputs.update-type != 'version-update:semver-patch'
+        env:
+          UPDATE_TYPE: ${{ steps.meta.outputs.update-type }}
+        run: echo "::notice::Update type '${UPDATE_TYPE:-unknown}' needs a human review, not auto-merging"
+
+      - name: Skip the esp-rs group
+        if: steps.meta.outputs.dependency-group == 'esp-rs'
+        run: echo "::notice::The esp-rs group needs a check on a real station, not auto-merging"
+
+      # The cooldown in dependabot.yml is per dependency, and a grouped PR has
+      # been seen carrying a package still inside it. So before merging, read
+      # the publish date of every version the PR brings in, and leave the PR
+      # for a person if any is younger than a week.
+      - name: Check release age
+        id: age
+        if: steps.meta.outputs.update-type == 'version-update:semver-minor' || steps.meta.outputs.update-type == 'version-update:semver-patch'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          HEAD_REF: ${{ github.event.pull_request.head.ref }}
+          MIN_AGE_DAYS: '7'
+        run: |
+          set -euo pipefail
+
+          # Dependabot writes what it updated into the commit message:
+          #   - dependency-name: vite
+          #     dependency-version: 6.4.4
+          msg=$(gh api "repos/$GH_REPO/commits/$HEAD_SHA" --jq .commit.message)
+          # Scoped names come quoted ("@types/node"), so quotes are stripped.
+          deps=$(printf '%s\n' "$msg" | awk '
+            /^- dependency-name:/ { name = $3 }
+            /^  dependency-version:/ { print name, $2 }' | tr -d "\"'")
+
+          case "$HEAD_REF" in
+            dependabot/npm_and_yarn/*) ecosystem=npm ;;
+            dependabot/cargo/*) ecosystem=cargo ;;
+            *)
+              # Actions and images: the cooldown is the only wait
+              echo "ok=true" >> "$GITHUB_OUTPUT"; exit 0 ;;
+          esac
+
+          if [ -z "$deps" ]; then
+            echo "::notice::No dependency versions in the commit message, leaving it for a human"
+            echo "ok=false" >> "$GITHUB_OUTPUT"; exit 0
+          fi
+
+          now=$(date -u +%s)
+          ok=true
+          while read -r name version; do
+            case "$ecosystem" in
+              npm)
+                published=$(curl -fsS "https://registry.npmjs.org/${name/\//%2F}" \
+                  | jq -r --arg v "$version" '.time[$v] // empty') ;;
+              cargo)
+                published=$(curl -fsS -A "$GH_REPO dependabot-auto-merge" \
+                  "https://crates.io/api/v1/crates/$name/$version" \
+                  | jq -r '.version.created_at // empty') ;;
+            esac
+            if [ -z "$published" ]; then
+              echo "::notice::No publish date for $name@$version, leaving it for a human"
+              ok=false; continue
+            fi
+            age_days=$(( (now - $(date -u -d "$published" +%s)) / 86400 ))
+            if [ "$age_days" -lt "$MIN_AGE_DAYS" ]; then
+              echo "::notice::$name@$version is $age_days days old (< $MIN_AGE_DAYS), leaving it for a human"
+              ok=false
+            fi
+          done <<< "$deps"
+
+          echo "ok=$ok" >> "$GITHUB_OUTPUT"
+
+      - name: Wait for checks and merge
+        if: (steps.meta.outputs.update-type == 'version-update:semver-minor' || steps.meta.outputs.update-type == 'version-update:semver-patch') && steps.age.outputs.ok == 'true' && steps.meta.outputs.dependency-group != 'esp-rs'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          SELF: ${{ github.workflow }}
+        run: |
+          set -euo pipefail
+
+          # Let the other workflows for this push register their checks
+          sleep 30
+
+          # Every check except this workflow's own, as pending / ok / failed
+          summarize() {
+            gh pr view "$PR" --json headRefOid,statusCheckRollup | jq -r --arg self "$SELF" '
+              if .headRefOid != env.HEAD_SHA then "moved" else
+              [.statusCheckRollup[]
+                | select((.workflowName // "") != $self)
+                | if .__typename == "CheckRun" then
+                    if .status != "COMPLETED" then "pending"
+                    elif (.conclusion | IN("SUCCESS", "SKIPPED", "NEUTRAL")) then "ok"
+                    else "failed: \(.workflowName) / \(.name) (\(.conclusion))" end
+                  else
+                    if (.state | IN("PENDING", "EXPECTED")) then "pending"
+                    elif .state == "SUCCESS" then "ok"
+                    else "failed: \(.context) (\(.state))" end
+                  end
+              ]
+              | if length == 0 then "pending"
+                elif any(startswith("failed")) then map(select(startswith("failed"))) | join("\n")
+                elif any(. == "pending") then "pending"
+                else "ok" end
+              end'
+          }
+
+          while :; do
+            result=$(summarize)
+            case "$result" in
+              ok) break ;;
+              pending) sleep 30 ;;
+              moved) echo "::notice::Head moved on, a newer run takes over"; exit 0 ;;
+              *) echo "::notice::Not auto-merging, a check failed:"; echo "$result"; exit 0 ;;
+            esac
+          done
+
+          # Nothing requires the branch to be up to date, so a PR that fell
+          # behind master merges as is; Dependabot rebases it on conflicts
+          gh pr merge "$PR" --squash --match-head-commit "$HEAD_SHA"
