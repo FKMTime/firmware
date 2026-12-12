@@ -35,7 +35,7 @@ jobs:
             args: --no-default-features --features v5 --target=riscv32imc-unknown-none-elf --workspace -- -D warnings
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
       - name: Setup Rust (riscv)
         uses: dtolnay/rust-toolchain@stable
         with:
