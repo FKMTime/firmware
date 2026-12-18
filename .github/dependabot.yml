@@ -1,0 +1,74 @@
+# Dependency updates.
+#
+# Monthly and grouped, so a month of updates is a few PRs instead of a dozen,
+# each running the seven-job build matrix. The cooldown keeps a release out of
+# a PR until it is a week old (two for a major): hijacked releases are usually
+# spotted and pulled within days. Security updates ignore both the schedule
+# and the cooldown and arrive at once, grouped.
+#
+# The nightly toolchain (rust-toolchain.toml) is not something Dependabot
+# updates; it moves by hand.
+version: 2
+updates:
+  # The firmware and the standalone host-tests crate (its own Cargo.lock).
+  # Neither has dev-dependencies, so minors and patches share one group.
+  - package-ecosystem: cargo
+    directories:
+      - "/"
+      - "/host-tests"
+    schedule:
+      interval: monthly
+      day: monday # ignored for monthly; kept for readability
+      time: "06:00"
+      timezone: Europe/Warsaw
+    open-pull-requests-limit: 10
+    cooldown:
+      default-days: 7
+      semver-major-days: 14
+    groups:
+      # The esp-rs HAL stack and what is built on it move together: esp-hal,
+      # esp-radio and esp-rtos release in lockstep, embassy follows esp-rtos,
+      # and the esp-hal-* driver crates each pin an esp-hal. Any update type,
+      # so a breaking release arrives as one PR that can build. The auto-merge
+      # workflow never merges this group: it needs a check on a real station.
+      esp-rs:
+        patterns:
+          - "esp-*"
+          - "esp32c3"
+          - "embassy-*"
+          - "trouble-host"
+      cargo-minor-patch:
+        patterns:
+          - "*"
+        update-types:
+          - minor
+          - patch
+      security:
+        applies-to: security-updates
+        patterns:
+          - "*"
+    ignore:
+      # Patched from vendor/esp-storage through [patch.crates-io]. A version
+      # bump here leaves the patch unused and silently brings back the flash
+      # size bug it fixes; see vendor/README.md for when it can go.
+      - dependency-name: esp-storage
+      # Pinned to git revisions on purpose: embassy-crypto* must stay on the
+      # embassy revision embedded-tls uses, and ag-lcd-async is a fork.
+      - dependency-name: embedded-tls
+      - dependency-name: embassy-crypto
+      - dependency-name: embassy-crypto-rustcrypto
+      - dependency-name: ag-lcd-async
+
+  - package-ecosystem: github-actions
+    directory: "/"
+    schedule:
+      interval: monthly
+      day: monday
+      time: "06:00"
+      timezone: Europe/Warsaw
+    cooldown:
+      default-days: 7
+    groups:
+      github-actions:
+        patterns:
+          - "*"

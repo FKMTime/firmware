@@ -346,7 +346,7 @@ fn render(s: &View, text: &mut LcdText, local: &Local) -> Live {
             );
             text.print(1, error, Align::Center, true);
         }
-        Screen::Custom(l1, l2) => {
+        Screen::Custom(l1, l2) | Screen::CardAssign(l1, l2) => {
             text.print(0, l1, Align::Center, true);
             text.print(1, l2, Align::Center, true);
         }

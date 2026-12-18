@@ -134,6 +134,9 @@ pub enum Scene {
     AutoSetupWait,
     /// Waiting for MDNS
     MdnsWait,
+    /// Card mode: the panel uses the station as its card reader ([`Solve::card_mode`]). Not
+    /// timing, so it ranks below [`Scene::WaitingForCompetitor`], which it is entered from.
+    CardAssign,
     WaitingForCompetitor,
     GroupSelect,
     CompetitorInfo,
@@ -153,7 +156,7 @@ impl Scene {
     pub fn can_sleep(&self) -> bool {
         !matches!(
             self,
-            Scene::Update | Scene::WifiConnect | Scene::AutoSetupWait
+            Scene::Update | Scene::WifiConnect | Scene::AutoSetupWait | Scene::CardAssign
         )
     }
 }
@@ -176,6 +179,15 @@ pub enum ErrorLogEntryStage {
     Details,
 }
 
+/// What card mode shows, until when the server's lease runs.
+#[derive(Debug, Clone)]
+pub struct CardMode {
+    pub line1: DisplayText,
+    pub line2: DisplayText,
+    /// Card mode ends on its own here unless the server sends it again.
+    pub lease_end: Instant,
+}
+
 /// The current attempt: one source of truth for scene, competitor, group and times.
 #[derive(Debug, Clone)]
 pub struct Solve {
@@ -196,6 +208,9 @@ pub struct Solve {
     pub delegate_hold: Option<u8>,
     /// Stackmat stops the timer at the group's limit once; cleared after it fired.
     pub limit_armed: bool,
+    /// Set while in card mode; cleared when card mode is left or its lease ends (a scene change
+    /// outside card mode, e.g. an update starting, can leave it set until then).
+    pub card_mode: Option<CardMode>,
 }
 
 impl Hash for Solve {
@@ -215,6 +230,11 @@ impl Hash for Solve {
         self.competitor_display.hash(h);
         self.delegate_used.hash(h);
         self.delegate_hold.hash(h);
+        // not the lease: a refresh with the same lines is no change
+        self.card_mode
+            .as_ref()
+            .map(|m| (&m.line1, &m.line2))
+            .hash(h);
     }
 }
 
@@ -237,6 +257,7 @@ impl Solve {
             delegate_used: false,
             delegate_hold: None,
             limit_armed: false,
+            card_mode: None,
         }
     }
 
@@ -320,6 +341,48 @@ impl Solve {
         log::info!("Inspection over the limit: DNF");
         self.dnf_inspection(deadline);
         true
+    }
+
+    /// Enters card mode, or refreshes its lines and lease. Only from waiting for a competitor
+    /// with nothing started (no competitor, time, inspection or delegate call), so no attempt is
+    /// lost; returns false (and changes nothing) otherwise.
+    pub fn enter_card_mode(
+        &mut self,
+        line1: DisplayText,
+        line2: DisplayText,
+        lease_end: Instant,
+    ) -> bool {
+        let idle = self.scene == Scene::WaitingForCompetitor
+            && self.current_competitor.is_none()
+            && self.solve_time.is_none()
+            && self.inspection_start.is_none()
+            && self.delegate_hold.is_none();
+        if !idle && self.scene != Scene::CardAssign {
+            return false;
+        }
+        self.scene = Scene::CardAssign;
+        self.card_mode = Some(CardMode {
+            line1,
+            line2,
+            lease_end,
+        });
+        true
+    }
+
+    /// Back to waiting for a competitor (no-op outside card mode).
+    pub fn leave_card_mode(&mut self) {
+        if self.scene == Scene::CardAssign {
+            self.scene = Scene::WaitingForCompetitor;
+        }
+        self.card_mode = None;
+    }
+
+    /// Leaves card mode once its lease ran out at `now` (the server stopped refreshing it).
+    pub fn end_expired_card_mode(&mut self, now: Instant) {
+        if self.card_mode.as_ref().is_some_and(|m| now >= m.lease_end) {
+            log::info!("Card mode lease expired");
+            self.leave_card_mode();
+        }
     }
 
     pub fn to_saved(&self) -> Option<SavedGlobalState> {
@@ -570,7 +633,7 @@ impl GlobalStateInner {
     }
 
     /// Buttons/cards are ignored while an error, a reset confirmation, a lost connection, a setup
-    /// scene or a pending delegate call is shown.
+    /// scene, card mode or a pending delegate call is shown.
     pub fn should_skip_other_actions(&self) -> bool {
         if self.ui.read(|u| u.error_text.is_some() || u.confirm_reset)
             || crate::buttons::delegate_pending()
@@ -586,7 +649,8 @@ impl GlobalStateInner {
             }
         }
 
-        scene <= Scene::MdnsWait
+        // the setup scenes and card mode (only the config menu hold works there)
+        scene <= Scene::CardAssign
     }
 }
 

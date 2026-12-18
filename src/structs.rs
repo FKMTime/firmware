@@ -134,6 +134,26 @@ pub enum TimerPacketInner {
         volume: Option<u8>,
     },
     DumpCrashLog,
+
+    /// Card mode (the station is the panel's card reader, SPEC-015). `enabled` enters it (only
+    /// from waiting for a competitor) or updates the lines; `false` leaves it. The station
+    /// leaves it on its own after `lease_s` seconds without another one.
+    CardAssignMode {
+        enabled: bool,
+        line1: DisplayText,
+        line2: DisplayText,
+        lease_s: u32,
+    },
+    /// A card tapped in card mode, to be assigned to the person the panel picked.
+    AssignCardRequest {
+        card_id: u64,
+        /// The server may accept the card: secure RFID is off, or the card carries this
+        /// competition's signature (it had it already, or this tap signed it). `false` only with
+        /// secure RFID on when signing failed; the server answers with an error.
+        signed: bool,
+        sign_key: u32,
+    },
+    AssignCardResponse(AssignCardResponsePacket),
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
@@ -188,6 +208,13 @@ pub struct DelegateResponsePacket {
     pub penalty: Option<i64>,
 }
 
+/// The server's answer to an assigned card, shown for a moment in card mode.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct AssignCardResponsePacket {
+    pub line1: DisplayText,
+    pub line2: DisplayText,
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct ApiError {
     pub error: MessageText,
@@ -233,6 +260,21 @@ impl FromPacket for DelegateResponsePacket {
         match packet.data {
             TimerPacketInner::DelegateResponse(delegate_response_packet) => {
                 Ok(delegate_response_packet)
+            }
+            TimerPacketInner::ApiError(api_error) => Err(api_error),
+            _ => Err(ApiError {
+                error: "Wrong response type!".into(),
+                should_reset_time: false,
+            }),
+        }
+    }
+}
+
+impl FromPacket for AssignCardResponsePacket {
+    fn from_packet(packet: TimerPacket) -> Result<Self, ApiError> {
+        match packet.data {
+            TimerPacketInner::AssignCardResponse(assign_card_response_packet) => {
+                Ok(assign_card_response_packet)
             }
             TimerPacketInner::ApiError(api_error) => Err(api_error),
             _ => Err(ApiError {

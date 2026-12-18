@@ -120,7 +120,7 @@ impl Parser {
     }
 }
 
-/// What a confirmed state change means for the solve.
+/// What a frame means for the solve: a confirmed state change, or a run over its limit.
 #[derive(PartialEq, Debug, Clone, Copy)]
 pub enum Event {
     /// Timer started; `at` = when it read 0 (same clock as the `now` passed in).
@@ -130,6 +130,26 @@ pub enum Event {
     /// Timer stopped showing this time (ms).
     Stop(u64),
     Reset,
+    /// The attempt's solve went over its time limit: a DNF at that limit (ms).
+    OverLimit(u64),
+}
+
+/// The attempt the station holds, as the stackmat loop needs it.
+#[derive(PartialEq, Debug, Clone, Copy, Default)]
+pub struct Attempt {
+    /// The station is timing it: it accepted this run's start and has no time for it yet.
+    pub timing: bool,
+    /// Its armed time limit (ms).
+    pub limit: Option<u64>,
+}
+
+impl Attempt {
+    /// The limit a time the timer shows now goes over, if it counts against this attempt.
+    /// Only a run the attempt started counts: a timer still showing an older time (the previous
+    /// competitor's, a discarded solve) must not DNF a competitor who just scanned in.
+    pub fn over_limit(&self, shown_ms: u64) -> Option<u64> {
+        self.limit.filter(|&limit| self.timing && shown_ms > limit)
+    }
 }
 
 /// Turns frames into solve events. Times are µs on the caller's clock.
@@ -175,6 +195,20 @@ impl Tracker {
             StackmatTimerState::Stopped => Event::Stop(ms),
             _ => Event::Reset,
         })
+    }
+
+    /// [`Tracker::frame`] for the station's `attempt`: a run over its limit ends as
+    /// [`Event::OverLimit`] (the frame then doesn't count as a state change), and a stop only
+    /// counts while the attempt is timing, so a run it didn't start never becomes its time.
+    pub fn attempt_frame(&mut self, now: u64, frame: Frame, attempt: Attempt) -> Option<Event> {
+        if let Some(limit) = attempt.over_limit(frame.1) {
+            self.end_solve();
+            return Some(Event::OverLimit(limit));
+        }
+        match self.frame(now, frame)? {
+            Event::Stop(_) if !attempt.timing => None,
+            event => Some(event),
+        }
     }
 
     pub fn connected(&self, now: u64) -> bool {
@@ -460,6 +494,114 @@ mod tests {
         t.end_solve();
         t.frame(320_000, (Stopped, 150));
         assert_eq!(t.frame(400_000, (Stopped, 150)), None);
+    }
+
+    #[test]
+    fn older_time_never_counts_against_the_next_attempt() {
+        let limit = Some(60_000);
+        let waiting = Attempt::default();
+        let previous = Attempt {
+            timing: true,
+            limit: None,
+        };
+        let scanned = Attempt {
+            timing: false,
+            limit,
+        };
+        let timing = Attempt {
+            timing: true,
+            limit,
+        };
+        let mut t = Tracker::new(0);
+        let mut at = 0;
+        let mut step = |t: &mut Tracker, frame: Frame, attempt: Attempt| {
+            at += 80_000;
+            t.attempt_frame(at, frame, attempt)
+        };
+
+        // the previous competitor's 75 s solve, stopped; the timer is not reset after it
+        step(&mut t, (Reset, 0), waiting);
+        step(&mut t, (Reset, 0), waiting);
+        step(&mut t, (Running, 0), waiting);
+        step(&mut t, (Running, 80), waiting);
+        step(&mut t, (Stopped, 75_000), previous);
+        assert_eq!(
+            step(&mut t, (Stopped, 75_000), previous),
+            Some(Event::Stop(75_000))
+        );
+
+        // the next competitor scans in, their group has a 60 s limit: the old 75 s is no DNF
+        for _ in 0..5 {
+            assert_eq!(step(&mut t, (Stopped, 75_000), scanned), None);
+        }
+
+        // their own solve, started after the scan, still stops at the limit as a DNF
+        assert_eq!(step(&mut t, (Reset, 0), scanned), None);
+        assert_eq!(step(&mut t, (Reset, 0), scanned), Some(Event::Reset));
+        step(&mut t, (Running, 0), scanned);
+        assert!(matches!(
+            step(&mut t, (Running, 80), scanned),
+            Some(Event::Start { .. })
+        ));
+        assert_eq!(step(&mut t, (Running, 59_990), timing), None);
+        assert_eq!(
+            step(&mut t, (Running, 60_010), timing),
+            Some(Event::OverLimit(60_000))
+        );
+
+        // a stop straight from under to over the limit is a DNF too
+        let mut t = Tracker::new(0);
+        step(&mut t, (Running, 0), waiting);
+        step(&mut t, (Running, 80), waiting);
+        step(&mut t, (Running, 59_900), timing);
+        assert_eq!(
+            step(&mut t, (Stopped, 60_005), timing),
+            Some(Event::OverLimit(60_000))
+        );
+    }
+
+    #[test]
+    fn run_the_attempt_did_not_start_is_not_its_time() {
+        // the timer kept running after the previous attempt ended (limit DNF, reset hold):
+        // the next competitor scans in, and its stop must not become their time
+        let scanned = Attempt {
+            timing: false,
+            limit: Some(60_000),
+        };
+        let mut t = Tracker::new(0);
+        t.frame(0, (Running, 0));
+        t.frame(80_000, (Running, 80));
+        assert_eq!(t.attempt_frame(160_000, (Running, 30_000), scanned), None);
+        assert_eq!(t.attempt_frame(240_000, (Stopped, 30_100), scanned), None);
+        assert_eq!(t.attempt_frame(320_000, (Stopped, 30_100), scanned), None);
+
+        // the same stop of a run the station is timing is the attempt's time
+        let mut t = Tracker::new(0);
+        t.frame(0, (Running, 0));
+        t.frame(80_000, (Running, 80));
+        let timing = Attempt {
+            timing: true,
+            ..scanned
+        };
+        t.attempt_frame(240_000, (Stopped, 30_100), timing);
+        assert_eq!(
+            t.attempt_frame(320_000, (Stopped, 30_100), timing),
+            Some(Event::Stop(30_100))
+        );
+    }
+
+    #[test]
+    fn untimed_run_over_the_limit_is_no_dnf() {
+        // a run the station never timed, already past the next competitor's limit
+        let scanned = Attempt {
+            timing: false,
+            limit: Some(60_000),
+        };
+        let mut t = Tracker::new(0);
+        t.frame(0, (Running, 0));
+        t.frame(80_000, (Running, 80));
+        assert_eq!(t.attempt_frame(160_000, (Running, 75_000), scanned), None);
+        assert_eq!(scanned.over_limit(75_000), None);
     }
 
     #[test]
