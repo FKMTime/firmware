@@ -19,7 +19,7 @@ pub mod stackmat;
 #[path = "../../src/utils/text.rs"]
 pub mod text;
 pub mod utils {
-    pub use crate::{bounded, text};
+    pub use crate::{bounded, phone, text};
 }
 #[path = "../../src/bluetooth/codec.rs"]
 pub mod ble_codec;
@@ -668,12 +668,14 @@ mod outgoing_json {
                 is_competitor: true,
                 attendance_device: None,
                 sign_key: 5,
+                phone: None,
             },
             TimerPacketInner::CardInfoRequest {
                 card_id: 1,
                 is_competitor: false,
                 attendance_device: Some(true),
                 sign_key: 5,
+                phone: Some(super::phone_packet::proof()),
             },
             TimerPacketInner::Battery {
                 level: Some(87.5),
@@ -706,6 +708,69 @@ mod outgoing_json {
                 data,
             });
         }
+    }
+}
+
+/// A phone tap's proof, as the connector reads it: every field an array of bytes.
+#[cfg(test)]
+mod phone_packet {
+    use crate::structs::{PhoneProof, TimerPacket, TimerPacketInner};
+
+    pub fn proof() -> PhoneProof {
+        let mut public_key = [0xab; 33];
+        public_key[0] = 0x02;
+        PhoneProof {
+            public_key,
+            nonce: [0x01; 16],
+            signature: core::array::from_fn(|i| i as u8),
+        }
+    }
+
+    #[test]
+    fn card_info_request_carries_the_proof() {
+        let packet = TimerPacket {
+            tag: Some(11),
+            data: TimerPacketInner::CardInfoRequest {
+                card_id: 42,
+                is_competitor: true,
+                attendance_device: None,
+                sign_key: 0,
+                phone: Some(proof()),
+            },
+        };
+        let mut buf = [0u8; 1024];
+        let n = serde_json_core::to_slice(&packet, &mut buf).unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&buf[..n]).unwrap();
+
+        let mut public_key = vec![0x02];
+        public_key.extend([0xab; 32]);
+        assert_eq!(
+            json,
+            serde_json::json!({"tag": 11, "data": {"card_info_request": {
+                "card_id": 42, "is_competitor": true, "sign_key": 0,
+                "phone": {
+                    "public_key": public_key,
+                    "nonce": vec![1u8; 16],
+                    "signature": (0..64).collect::<Vec<u8>>(),
+                },
+            }}})
+        );
+    }
+
+    #[test]
+    fn a_card_sends_no_phone() {
+        let packet = TimerPacket {
+            tag: None,
+            data: TimerPacketInner::CardInfoRequest {
+                card_id: 42,
+                is_competitor: true,
+                attendance_device: None,
+                sign_key: 0,
+                phone: None,
+            },
+        };
+        let json = serde_json::to_string(&packet).unwrap();
+        assert!(!json.contains("phone"), "{json}");
     }
 }
 

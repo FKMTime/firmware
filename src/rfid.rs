@@ -1,7 +1,7 @@
 use crate::{
     consts::{PHONE_REPEAT_MS, PHONE_TAP_BUDGET_MS, RFID_RETRY_INIT_MS},
     state::{GlobalState, MenuScene, Scene, current_epoch},
-    structs::{AssignCardResponsePacket, CardInfoResponsePacket, SolveConfirmPacket},
+    structs::{AssignCardResponsePacket, CardInfoResponsePacket, PhoneProof, SolveConfirmPacket},
     translations::{TranslationKey, get_translation},
     utils::phone::{self, Hex, SelectAnswer},
 };
@@ -130,9 +130,10 @@ pub async fn rfid_task(
         let is_server_connected =
             cfg!(feature = "qa") || global_state.status.read(|s| s.server_connected) == Some(true);
 
-        let repeat_ms = if card.phone { PHONE_REPEAT_MS } else { 500 };
+        let is_phone = card.phone.is_some();
+        let repeat_ms = if is_phone { PHONE_REPEAT_MS } else { 500 };
         let repeat = last_card.0 == card_uid && last_scan_time < repeat_ms;
-        if repeat && card.phone {
+        if repeat && is_phone {
             // a held phone keeps coming back: it stays one tap until it's taken away
             last_card.1 = Instant::now();
         }
@@ -163,8 +164,9 @@ pub async fn rfid_task(
 struct Card {
     uid: u128,
     selected: Option<Uid>,
-    /// A phone with the FKMTime app: `uid` is its phone id, and phones need no signing.
-    phone: bool,
+    /// A phone with the FKMTime app and the proof it signed: `uid` is its phone id, and phones
+    /// need no signing.
+    phone: Option<PhoneProof>,
 }
 
 /// The next scanned card from the reader. A card that speaks ISO-DEP may be a phone with the
@@ -183,11 +185,11 @@ async fn next_card<I: Interface>(mfrc522: &mut Mfrc522<I>) -> Option<Card> {
         let tap = read_phone(mfrc522, start).await;
         log::info!("[PHONE] select to done: {} ms", start.elapsed().as_millis());
         match tap {
-            PhoneTap::Phone(id) => {
+            PhoneTap::Phone(id, proof) => {
                 return Some(Card {
                     uid: id.into(),
                     selected: Some(selected),
-                    phone: true,
+                    phone: Some(proof),
                 });
             }
             PhoneTap::Failed => return None,
@@ -205,7 +207,7 @@ async fn next_card<I: Interface>(mfrc522: &mut Mfrc522<I>) -> Option<Card> {
     Some(Card {
         uid: selected.to_u128(),
         selected: Some(selected),
-        phone: false,
+        phone: None,
     })
 }
 
@@ -216,8 +218,8 @@ fn is_random_uid(uid: &Uid) -> bool {
 
 /// What a card with ISO-DEP turned out to be.
 enum PhoneTap {
-    /// The FKMTime app signed: its phone id.
-    Phone(u64),
+    /// The FKMTime app signed: its phone id and proof.
+    Phone(u64, PhoneProof),
     /// No ISO-DEP answer, or no FKMTime app: a card like any other.
     NotPhone,
     /// The app answered, then the exchange failed (phone moved away, timeout): no card.
@@ -305,7 +307,14 @@ async fn phone_exchange<I: Interface>(iso: &mut IsoDep<'_, I>, deadline: Instant
         Hex(&nonce)
     );
     log::info!("[PHONE] signature {}", Hex(&signature));
-    PhoneTap::Phone(id)
+    PhoneTap::Phone(
+        id,
+        PhoneProof {
+            public_key,
+            nonce,
+            signature,
+        },
+    )
 }
 
 /// Sends one APDU within the tap's deadline, logging it, the answer and the time it took.
@@ -525,8 +534,8 @@ async fn handle_card<I: Interface>(
     global_state: &GlobalState,
 ) {
     let card_uid = card.uid;
-    let phone = card.phone;
-    if let Some(card) = &card.selected {
+    let phone = card.phone.is_some();
+    if let Some(selected) = &card.selected {
         if !crate::state::SESSION.read(|s| s.trust_server) {
             log::error!("Skipping card scan. Server not trusted!");
             global_state
@@ -543,8 +552,8 @@ async fn handle_card<I: Interface>(
             return;
         }
         let sign_res = match menu_scene {
-            Some(MenuScene::Signing) => Some(sign_card(mfrc522, card, card_uid).await),
-            Some(MenuScene::Unsigning) => Some(unsign_card(mfrc522, card).await),
+            Some(MenuScene::Signing) => Some(sign_card(mfrc522, selected, card_uid).await),
+            Some(MenuScene::Unsigning) => Some(unsign_card(mfrc522, selected).await),
             _ => None,
         };
 
@@ -564,7 +573,7 @@ async fn handle_card<I: Interface>(
             // a phone can't carry the sector-15 signature: it proved itself by signing the nonce
             let signed = phone
                 || !crate::state::SESSION.read(|s| s.secure_rfid)
-                || sign_for_assignment(mfrc522, card, card_uid).await;
+                || sign_for_assignment(mfrc522, selected, card_uid).await;
             _ = mfrc522.halt().await;
             _ = mfrc522.stop_crypto1().await;
             assign_card(global_state, card_uid, signed).await;
@@ -574,7 +583,7 @@ async fn handle_card<I: Interface>(
         if crate::state::SESSION.read(|s| s.secure_rfid) {
             if phone {
                 log::info!("[PHONE] phones need no signing, skipping the secured card check");
-            } else if !is_card_secured(mfrc522, card, card_uid).await {
+            } else if !is_card_secured(mfrc522, selected, card_uid).await {
                 _ = mfrc522.halt().await;
                 _ = mfrc522.stop_crypto1().await;
                 return;
@@ -602,6 +611,7 @@ async fn handle_card<I: Interface>(
             is_competitor,
             attendance_device: None,
             sign_key: crate::state::SETTINGS.read(|s| s.sign_key),
+            phone: card.phone.clone(),
         },
         Duration::from_millis(crate::consts::WS_RESEND_TIMEOUT_MS),
     );

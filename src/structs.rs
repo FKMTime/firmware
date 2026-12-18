@@ -1,4 +1,7 @@
-use crate::utils::bounded::{BoundedString, CappedVec};
+use crate::utils::{
+    bounded::{BoundedString, CappedVec},
+    phone::{NONCE_LEN, PUBLIC_KEY_LEN, SIGNATURE_LEN},
+};
 use alloc::{string::String, vec::Vec};
 use serde::{Deserialize, Serialize};
 
@@ -101,6 +104,10 @@ pub enum TimerPacketInner {
         attendance_device: Option<bool>,
 
         sign_key: u32,
+
+        /// Sent when a phone is tapped instead of a card.
+        #[serde(default, skip_deserializing, skip_serializing_if = "Option::is_none")]
+        phone: Option<PhoneProof>,
     },
     CardInfoResponse(CardInfoResponsePacket),
     AttendanceMarked,
@@ -154,6 +161,25 @@ pub enum TimerPacketInner {
         sign_key: u32,
     },
     AssignCardResponse(AssignCardResponsePacket),
+}
+
+/// What a tapped phone proved it holds its key with: sent as arrays of bytes.
+#[derive(Serialize, Debug, Clone)]
+pub struct PhoneProof {
+    #[serde(serialize_with = "byte_array")]
+    pub public_key: [u8; PUBLIC_KEY_LEN],
+    #[serde(serialize_with = "byte_array")]
+    pub nonce: [u8; NONCE_LEN],
+    #[serde(serialize_with = "byte_array")]
+    pub signature: [u8; SIGNATURE_LEN],
+}
+
+/// serde derives arrays only up to 32 elements
+fn byte_array<S: serde::Serializer, const N: usize>(
+    bytes: &[u8; N],
+    s: S,
+) -> Result<S::Ok, S::Error> {
+    bytes.as_slice().serialize(s)
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
