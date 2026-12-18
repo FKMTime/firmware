@@ -109,5 +109,3 @@ serde_json = "1.0.154"
 [patch.crates-io]
 # Cache the detected flash size before ROM reads change SPI1 state (see vendor/README.md).
 esp-storage = { path = "vendor/esp-storage" }
-# TODO: switch to the published 0.4.1 (ISO-DEP, for phone taps); git branch for the hardware test
-esp-hal-mfrc522 = { git = "https://github.com/filipton/esp-hal-mfrc522", branch = "iso-dep" }

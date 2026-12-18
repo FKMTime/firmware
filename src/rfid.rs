@@ -1,5 +1,5 @@
 use crate::{
-    consts::{PHONE_TAP_BUDGET_MS, RFID_RETRY_INIT_MS},
+    consts::{PHONE_REPEAT_MS, PHONE_TAP_BUDGET_MS, RFID_RETRY_INIT_MS},
     state::{GlobalState, MenuScene, Scene, current_epoch},
     structs::{AssignCardResponsePacket, CardInfoResponsePacket, SolveConfirmPacket},
     translations::{TranslationKey, get_translation},
@@ -130,7 +130,13 @@ pub async fn rfid_task(
         let is_server_connected =
             cfg!(feature = "qa") || global_state.status.read(|s| s.server_connected) == Some(true);
 
-        if (last_card.0 == card_uid && last_scan_time < 500) || !is_server_connected {
+        let repeat_ms = if card.phone { PHONE_REPEAT_MS } else { 500 };
+        let repeat = last_card.0 == card_uid && last_scan_time < repeat_ms;
+        if repeat && card.phone {
+            // a held phone keeps coming back: it stays one tap until it's taken away
+            last_card.1 = Instant::now();
+        }
+        if repeat || !is_server_connected {
             log::warn!(
                 "Skipping card scan: {last_scan_time:?} {card_uid} {}",
                 last_card.0
@@ -189,12 +195,23 @@ async fn next_card<I: Interface>(mfrc522: &mut Mfrc522<I>) -> Option<Card> {
             // it as well (SAK 0x28)
             PhoneTap::NotPhone => selected = reselect(mfrc522).await.unwrap_or(selected),
         }
+        // a phone without the app (or before it's ready) has only its random UID, new on every
+        // tap: it identifies nothing
+        if is_random_uid(&selected) {
+            log::info!("[PHONE] random UID {:02X?}, ignored", selected.as_bytes());
+            return None;
+        }
     }
     Some(Card {
         uid: selected.to_u128(),
         selected: Some(selected),
         phone: false,
     })
+}
+
+/// A random UID (ISO/IEC 14443-3: 4 bytes starting with `08`), as phones send.
+fn is_random_uid(uid: &Uid) -> bool {
+    matches!(uid.as_bytes(), [0x08, _, _, _])
 }
 
 /// What a card with ISO-DEP turned out to be.

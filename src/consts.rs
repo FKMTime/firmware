@@ -21,6 +21,9 @@ pub const LCD_INSPECTION_FRAME_TIME: u64 = 1000 / 30;
 pub const RFID_RETRY_INIT_MS: u64 = 1500;
 /// A phone tap (RATS, SELECT, SIGN) gives up this long after the card was selected.
 pub const PHONE_TAP_BUDGET_MS: u64 = 500;
+/// A phone held on the reader comes back with a new random UID about every 1-2 s after DESELECT:
+/// the same phone seen again within this (counted from its last sighting) is still the same tap.
+pub const PHONE_REPEAT_MS: u64 = 3000;
 pub const WS_RETRY_MS: u64 = 1000;
 /// A request waits this long across reconnects (a Wi-Fi drop lasts 10-25 s).
 pub const WS_RESEND_TIMEOUT_MS: u64 = 30_000;
