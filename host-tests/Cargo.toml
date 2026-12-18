@@ -13,6 +13,7 @@ serde-json-core = { version = "0.7.0", default-features = false }
 embedded-graphics = "0.8.2"
 profont = "0.7.0"
 qrcodegen-no-heap = "1.8.1"
+sha2 = { version = "0.11.3", default-features = false }
 
 [features]
 v3 = []

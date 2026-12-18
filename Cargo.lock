@@ -275,7 +275,7 @@ dependencies = [
  "embedded-io 0.7.1",
  "embedded-io-async 0.7.0",
  "futures-intrusive",
- "heapless 0.9.4",
+ "heapless 0.8.0",
 ]
 
 [[package]]
@@ -1467,9 +1467,9 @@ dependencies = [
 
 [[package]]
 name = "esp-hal-mfrc522"
-version = "0.4.0"
+version = "0.4.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9af6699634394c1dd59e1dff02669ded3274242475410265aca569267db90316"
+checksum = "87cb4a278bca75dec2f35a1871cc747a6c73eba8875e01bb021008a61a0d5db5"
 dependencies = [
  "embassy-time",
  "embedded-hal-async",
@@ -1885,6 +1885,7 @@ dependencies = [
  "serde",
  "serde-json-core",
  "serde_json",
+ "sha2",
  "static_cell",
  "trouble-host",
  "uuid",
