@@ -50,12 +50,13 @@ jobs:
           if [ "$NIGHTLY" = true ]; then
             runs='{"hw": ["v3", "v4", "v5"], "suite": ["fuzz", "competition"]}'
           else
-            runs='{"hw": ["v4"], "suite": ["scenarios"]}'
+            # split so that a pull request waits minutes, not half an hour
+            runs='{"hw": ["v4"], "suite": ["scenarios"], "shard": [1, 2, 3, 4, 5]}'
           fi
           echo "runs=$runs" >> "$GITHUB_OUTPUT"
 
   simulate:
-    name: ${{ matrix.suite }} (${{ matrix.hw }})
+    name: ${{ matrix.suite }} (${{ matrix.hw }}${{ matrix.shard && format(', {0}', matrix.shard) || '' }})
     needs: plan
     runs-on: ubuntu-latest
     timeout-minutes: 55
@@ -128,9 +129,14 @@ jobs:
       - name: Replay scenarios
         if: matrix.suite == 'scenarios'
         working-directory: firmware
+        env:
+          SHARD: ${{ matrix.shard }}
+          SHARDS: ${{ strategy.job-total }}
         run: |
           failed=()
-          for file in sim/scenarios/*.json; do
+          files=(sim/scenarios/*.json)
+          for ((i = SHARD - 1; i < ${#files[@]}; i += SHARDS)); do
+            file=${files[i]}
             name=$(basename "$file" .json)
             echo "::group::$name"
             start=$SECONDS
@@ -164,6 +170,6 @@ jobs:
         if: failure() || cancelled()
         uses: actions/upload-artifact@v7
         with:
-          name: simulator-${{ matrix.suite }}-${{ matrix.hw }}
+          name: simulator-${{ matrix.suite }}-${{ matrix.hw }}-${{ matrix.shard || 1 }}
           path: firmware/sim/out/
           retention-days: 14
