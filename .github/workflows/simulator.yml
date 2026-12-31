@@ -1,0 +1,176 @@
+name: Simulator
+
+# Runs the firmware in esp-emu against a real micro-connector and its fake FKMTime (sim/README.md).
+# Pull requests and master replay sim/scenarios/. Every night, random fuzzing and competition days
+# run on each board, with new seeds each time.
+#
+# micro-connector calls this workflow for its own pull requests. Each repository is checked out at
+# the commit under test when the run belongs to it, and at its default branch otherwise. A change
+# that needs both sides can be run by hand with the two refs.
+
+on:
+  pull_request:
+  push:
+    branches:
+      - master
+    paths-ignore:
+      - "**/*.md"
+  schedule:
+    - cron: "23 1 * * *"
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: What to run
+        type: choice
+        options: [scenarios, nightly]
+        default: scenarios
+      firmware-ref:
+        description: "firmware branch, tag or commit (default: the selected branch)"
+        type: string
+      connector-ref:
+        description: "micro-connector branch, tag or commit (default: master)"
+        type: string
+  workflow_call:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: simulator-${{ github.repository }}-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  plan:
+    name: Plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      runs: ${{ steps.plan.outputs.runs }}
+    steps:
+      - name: Choose what to run
+        id: plan
+        env:
+          NIGHTLY: ${{ github.event_name == 'schedule' || inputs.mode == 'nightly' }}
+        run: |
+          if [ "$NIGHTLY" = true ]; then
+            runs='{"hw": ["v3", "v4", "v5"], "suite": ["fuzz", "competition"]}'
+          else
+            runs='{"hw": ["v4"], "suite": ["scenarios"]}'
+          fi
+          echo "runs=$runs" >> "$GITHUB_OUTPUT"
+
+  simulate:
+    name: ${{ matrix.suite }} (${{ matrix.hw }})
+    needs: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 55
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan.outputs.runs) }}
+    env:
+      CARGO_TERM_COLOR: always
+      ESP_EMU_VERSION: 1.1.0
+      ESP_EMU_SHA256: bcb940dcf48aa6a1b62dbdc4abc37f05431710f4040d9e2504723a5ea4fd5de9
+      ESPFLASH_VERSION: v4.7.0
+      NVS_TOOL_VERSION: 0.2.3
+      HW: ${{ matrix.hw }}
+    steps:
+      - name: Checkout firmware
+        uses: actions/checkout@v6
+        with:
+          repository: FKMTime/firmware
+          ref: ${{ inputs.firmware-ref }}
+          path: firmware
+          persist-credentials: false
+
+      # beside the firmware, where sim/monkey.py looks for it
+      - name: Checkout micro-connector
+        uses: actions/checkout@v6
+        with:
+          repository: FKMTime/micro-connector
+          ref: ${{ inputs.connector-ref }}
+          path: micro-connector
+          persist-credentials: false
+
+      - name: Setup Rust (riscv)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          target: riscv32imc-unknown-none-elf
+          toolchain: nightly
+          components: rust-src
+
+      - name: Enable caching
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: simulator-${{ matrix.hw }}
+          workspaces: |
+            firmware -> target/sim${{ matrix.hw != 'v4' && format('-{0}', matrix.hw) || '' }}
+            micro-connector
+
+      - name: Install esp-emu, espflash and the NVS tool
+        working-directory: ${{ runner.temp }}
+        run: |
+          mkdir -p "$HOME/.local/bin"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+          emu="esp-emu-$ESP_EMU_VERSION-x86_64-unknown-linux-gnu"
+          curl -fsSL -o emu.tar.gz \
+            "https://github.com/espressif/esp-emulator/releases/download/v$ESP_EMU_VERSION/$emu.tar.gz"
+          echo "$ESP_EMU_SHA256  emu.tar.gz" | sha256sum --check
+          tar xzf emu.tar.gz
+          install "$emu/esp-emu" "$HOME/.local/bin/"
+
+          curl -fsSL -o espflash.zip \
+            "https://github.com/esp-rs/espflash/releases/download/$ESPFLASH_VERSION/espflash-x86_64-unknown-linux-gnu.zip"
+          unzip -o -q espflash.zip -d "$HOME/.local/bin"
+          chmod +x "$HOME/.local/bin/espflash"
+
+          cargo install --locked "esp-nvs-partition-tool@$NVS_TOOL_VERSION"
+          "$HOME/.local/bin/esp-emu" --version
+
+      - name: Build micro-connector
+        working-directory: micro-connector
+        run: cargo build --locked --bins
+
+      - name: Replay scenarios
+        if: matrix.suite == 'scenarios'
+        working-directory: firmware
+        run: |
+          failed=()
+          for file in sim/scenarios/*.json; do
+            name=$(basename "$file" .json)
+            echo "::group::$name"
+            start=$SECONDS
+            python3 sim/monkey.py --hw "$HW" --replay-file "$file" || failed+=("$name")
+            echo "$name took $((SECONDS - start)) s"
+            echo "::endgroup::"
+          done
+          if [ ${#failed[@]} -gt 0 ]; then
+            echo "::error::Failed scenarios: ${failed[*]}"
+            exit 1
+          fi
+
+      # the log names a failing seed; the uploaded actions.json / day.json replays it
+      - name: Fuzz
+        if: matrix.suite == 'fuzz'
+        working-directory: firmware
+        env:
+          FIRST_SEED: ${{ github.run_number }}0
+        run: python3 sim/monkey.py --hw "$HW" --seeds "$FIRST_SEED-$((FIRST_SEED + 5))" --jobs 2 --minutes 5
+
+      - name: Competition days
+        if: matrix.suite == 'competition'
+        working-directory: firmware
+        env:
+          FIRST_SEED: ${{ github.run_number }}0
+        run: |
+          python3 sim/monkey.py --mode competition --hw "$HW" --seeds "$FIRST_SEED-$((FIRST_SEED + 1))" \
+            --jobs 2 --max-attempts 24
+
+      - name: Upload logs
+        if: failure() || cancelled()
+        uses: actions/upload-artifact@v7
+        with:
+          name: simulator-${{ matrix.suite }}-${{ matrix.hw }}
+          path: firmware/sim/out/
+          retention-days: 14

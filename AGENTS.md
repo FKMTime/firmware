@@ -14,9 +14,11 @@ cargo clippy --no-default-features --features v5 --target=riscv32imc-unknown-non
 cargo build --no-default-features --features v3 --target=riscv32imc-unknown-none-elf --release
 cargo build --no-default-features --features v4 --target=riscv32imc-unknown-none-elf --release
 cargo build --no-default-features --features v5 --target=riscv32imc-unknown-none-elf --release
+(cd host-tests && cargo +stable test --target "$(rustc +stable -vV | sed -n 's/host: //p')")
+(cd sim && python3 -m unittest test_monkey)
 ```
 
-Host tests live in `host-tests/` and the esp-emu simulator in `sim/` (see `sim/README.md`).
+CI also replays `sim/scenarios/` in the esp-emu simulator (see `sim/README.md`).
 
 ## Naming
 
