@@ -9,6 +9,21 @@ from unittest.mock import Mock, patch
 import monkey
 
 
+class DelegateRecovery(unittest.TestCase):
+    def test_open_calls_are_answered_before_the_device_is_expected_back(self):
+        run = monkey.Run.__new__(monkey.Run)
+        run.server = Mock()
+        run.server.attempts.return_value = [{"sessionId": "a", "status": "standard"},
+                                            {"sessionId": "b", "status": "unresolved"}]
+        run.check_alive = Mock()
+        run.state = Mock(side_effect=[{"dhold": "3"}, {"dhold": "-1"}])
+        with patch.object(monkey.time, "sleep"):
+            run.answer_delegate()
+        run.server.ctl.assert_called_once_with(cmd="resolve", sessionId="b", status="resolved",
+                                               noCards=True)
+        self.assertEqual(run.state.call_count, 2)
+
+
 class ReplayExecution(unittest.TestCase):
     def run_expired(self, replay_file):
         with tempfile.TemporaryDirectory() as directory:

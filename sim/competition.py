@@ -635,20 +635,24 @@ class Station(M.Run):
                 time.sleep(1)
                 insp_expect = 0
                 target = 0
-            self.stk("start")
-            self.poll(lambda s: s.get("scene") == "Timer", 5000, "timer running")
-            if "over_limit" in sl:
-                time.sleep(limit / 1000 + 1.5)
+            if target >= DNF_MS:  # the device ends the inspection itself, at the limit
+                s = self.poll(lambda s: s.get("scene") == "Finished" and s.get("conf") == "1", 5000,
+                              "inspection over the limit ⇒ DNF")
+                exp_time, pen, conf, insp_expect = 0, -1, True, DNF_MS
             else:
-                time.sleep(sp["solve"])
-            self.stk("stop")
-            shown = self.stackmat.shown
-            if "over_limit" in sl:
-                exp_time, pen = limit, -1
-            else:
-                exp_time = shown
-                pen = -1 if target >= DNF_MS else 2 if target >= PLUS2_MS else 0
-            s = self.poll(lambda s: s.get("scene") == "Finished", 5000, "finished")
+                self.stk("start")
+                self.poll(lambda s: s.get("scene") == "Timer", 5000, "timer running")
+                if "over_limit" in sl:
+                    time.sleep(limit / 1000 + 1.5)
+                else:
+                    time.sleep(sp["solve"])
+                self.stk("stop")
+                shown = self.stackmat.shown
+                if "over_limit" in sl:
+                    exp_time, pen = limit, -1
+                else:
+                    exp_time, pen = shown, 2 if target >= PLUS2_MS else 0
+                s = self.poll(lambda s: s.get("scene") == "Finished", 5000, "finished")
         rec["solve_ms"] = exp_time
         if int(s["time"]) != exp_time or norm_pen(s) != pen:
             raise Mismatch(f"after the stop: time {s['time']} pen {s['pen']}, expected {exp_time} ({pen})")
