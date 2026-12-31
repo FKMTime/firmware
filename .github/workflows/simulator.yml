@@ -5,8 +5,9 @@ name: Simulator
 # run on each board, with new seeds each time.
 #
 # micro-connector calls this workflow for its own pull requests. Each repository is checked out at
-# the commit under test when the run belongs to it, and at its default branch otherwise. A change
-# that needs both sides can be run by hand with the two refs.
+# the commit under test when the run belongs to it, and at its default branch otherwise.
+# There is no input for other refs: a run by hand from master would build that code with master's
+# cache, which the release workflow also uses.
 
 on:
   pull_request:
@@ -24,12 +25,6 @@ on:
         type: choice
         options: [scenarios, nightly]
         default: scenarios
-      firmware-ref:
-        description: "firmware branch, tag or commit (default: the selected branch)"
-        type: string
-      connector-ref:
-        description: "micro-connector branch, tag or commit (default: master)"
-        type: string
   workflow_call:
 
 permissions:
@@ -79,7 +74,6 @@ jobs:
         uses: actions/checkout@v6
         with:
           repository: FKMTime/firmware
-          ref: ${{ inputs.firmware-ref }}
           path: firmware
           persist-credentials: false
 
@@ -88,7 +82,6 @@ jobs:
         uses: actions/checkout@v6
         with:
           repository: FKMTime/micro-connector
-          ref: ${{ inputs.connector-ref }}
           path: micro-connector
           persist-credentials: false
 

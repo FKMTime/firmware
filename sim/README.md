@@ -151,8 +151,9 @@ does use the patched copy.
 
 `.github/workflows/simulator.yml` replays `sim/scenarios/` on every pull request here and in
 micro-connector, and fuzzes and plays competition days on v3, v4 and v5 every night with new seeds.
-Run it by hand (Actions → Simulator) to test two branches that need each other, or to start a
-nightly run. A failed run uploads its `sim/out/` as an artifact.
+Each side runs against the other's `master`, so a change that needs both goes in one repository
+first. Actions → Simulator starts a nightly run by hand. A failed run uploads its `sim/out/` as an
+artifact.
 
 ## Monkey (robustness fuzzing)
 
