@@ -7,6 +7,9 @@ on:
   pull_request:
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 env:
   CARGO_TERM_COLOR: always
   GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -46,3 +49,23 @@ jobs:
         uses: Swatinem/rust-cache@v2
       - name: Run command
         run: cargo ${{ matrix.action.command }} ${{ matrix.action.args }}
+
+  tests:
+    name: Tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+      # stable, not the firmware's nightly: that one reads build-std from .cargo/config.toml
+      - name: Setup Rust (host)
+        uses: dtolnay/rust-toolchain@stable
+      - name: Enable caching
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: host-tests
+      - name: Host tests
+        working-directory: host-tests
+        run: cargo +stable test --locked --target x86_64-unknown-linux-gnu
+      - name: Simulator runner tests
+        working-directory: sim
+        run: python3 -m unittest -v test_monkey

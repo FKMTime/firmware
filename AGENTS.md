@@ -14,9 +14,26 @@ cargo clippy --no-default-features --features v5 --target=riscv32imc-unknown-non
 cargo build --no-default-features --features v3 --target=riscv32imc-unknown-none-elf --release
 cargo build --no-default-features --features v4 --target=riscv32imc-unknown-none-elf --release
 cargo build --no-default-features --features v5 --target=riscv32imc-unknown-none-elf --release
+(cd host-tests && cargo +stable test --target "$(rustc +stable -vV | sed -n 's/host: //p')")
+(cd sim && python3 -m unittest test_monkey)
 ```
 
-Host tests live in `host-tests/` and the esp-emu simulator in `sim/` (see `sim/README.md`).
+CI also replays `sim/scenarios/` in the esp-emu simulator (see `sim/README.md`).
+
+## Tests
+
+A change in behaviour comes with a test in the same PR; a bug fix with one that fails without it.
+
+- Logic that doesn't need esp-hal (parsing, packets, timing, text): a unit test in `host-tests/`.
+  Keep such logic in its own module under `src/`, so it can be tested there.
+- What the station does (buttons, cards, screens, stackmat, server answers): a scenario in
+  `sim/scenarios/`. Set `"hw"` when it only applies to one board.
+- A changed rule or limit (times, penalties, delegate flow): also update what `sim/monkey.py` and
+  `sim/competition.py` expect, or the nightly runs fail.
+
+The simulator can't cover BLE, sleep or real RFID range. Check those on a real station and say so in
+the PR, as for anything else left without a test. Refactors, docs and dependency updates need no new
+test.
 
 ## Naming
 

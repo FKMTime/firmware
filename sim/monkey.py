@@ -38,6 +38,7 @@ KNOWN_CARDS = {COMPETITOR, JUDGE, MULTI}
 HOLDS = [5, 20, 29, 31, 80, 150, 400, 990, 1010, 1500, 2990, 3010, 4500, 9990, 10010, 12500]
 SLOW = 3  # emulated time runs up to ~3x slower than real time with several instances
 SRV_PORT = 18100  # per-job server port base, away from the default 8080 other sims use
+DELEGATE_TIMEOUT_S = 5 * 60  # src/consts.rs: the device waits this long for the delegate
 HEAP_LIMIT = 0.92  # of the heap size printed by the firmware
 # v3: the emulated LCD may differ from what the firmware wrote only this long (emulated ms)
 LCD_STALE_MS = 4000
@@ -522,6 +523,14 @@ class Run:
         self.emu.send("sw1 300")
         self.after_reboot(before)
 
+    def answer_delegate(self):
+        """A called delegate decides (no cards needed). Until then the device takes no input by
+        design; a call whose answer can't reach it ends with the device's own 5 min timeout."""
+        for a in self.server.attempts():
+            if a["status"] == "unresolved":
+                self.server.ctl(cmd="resolve", sessionId=a["sessionId"], status="resolved", noCards=True)
+        self.wait_for(lambda s: s.get("dhold") != "3", DELEGATE_TIMEOUT_S + 30, "delegate call to end")
+
     def recover(self):
         """What a user who knows the device does to get back to idle. Fails ⇒ softlock."""
         self.stackmat.cmd("on")
@@ -539,6 +548,11 @@ class Run:
                 stable = self.state()
                 if all(stable.get(k) == v for k, v in IDLE.items()) and stable.get("msg") == "0":
                     return stable
+                continue
+            if s.get("dhold") == "3":
+                asked = time.monotonic()
+                self.answer_delegate()
+                t0 += time.monotonic() - asked  # the 60 s are for the user, not the delegate
                 continue
             # reconnecting / timer replugged above: the device must come back by itself
             # (while it shows the disconnected screen it ignores input by design)

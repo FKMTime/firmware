@@ -147,6 +147,14 @@ A solve: `card 69420`, `btn 1`, stackmat `start` … `stop`, `btn 3`, `card 3004
 Cargo prints "patch `esp-hal` … was not used" for the separately built std library; the firmware
 does use the patched copy.
 
+## In CI
+
+`.github/workflows/simulator.yml` replays `sim/scenarios/` on every pull request here and in
+micro-connector, and fuzzes and plays competition days on v3, v4 and v5 every night with new seeds.
+Each side runs against the other's `master`, so a change that needs both goes in one repository
+first. Actions → Simulator starts a nightly run by hand. A failed run uploads its `sim/out/` as an
+artifact.
+
 ## Monkey (robustness fuzzing)
 
 `sim/monkey.py` runs the firmware in esp-emu with its own micro-connector per instance and abuses
