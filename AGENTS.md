@@ -31,7 +31,8 @@ A change in behaviour comes with a test in the same PR; a bug fix with one that 
 - A changed rule or limit (times, penalties, delegate flow): also update what `sim/monkey.py` and
   `sim/competition.py` expect, or the nightly runs fail.
 
-The simulator can't cover BLE, sleep or real RFID range. Check those on a real station and say so in
+The simulator covers BLE only as far as Wi-Fi provisioning (`sim/ble_phone.py --test`), and not sleep
+or real RFID range. Check those on a real station and say so in
 the PR, as for anything else left without a test. Refactors, docs and dependency updates need no new
 test.
 

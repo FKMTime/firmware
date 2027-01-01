@@ -88,6 +88,12 @@ def en_claim() -> bytes:
     return sub(19, b"")
 
 
+def time_claim() -> bytes:
+    """The chip's clock: it runs only as far as this consumer's `time_grant`s reach, and tells it
+    (TimeWaiting) when it stands still. Everything sent before that stop has been read by then."""
+    return sub(23, b"")
+
+
 # ── to the emulator ─────────────────────────────────────────────────────────────────────────
 
 def register(name: str, claims) -> bytes:
@@ -106,6 +112,10 @@ def en_drive(at_ns: int, level: bool) -> bytes:
 
 def analog_drive(pin: int, millivolts: int) -> bytes:
     return sub(13, num(1, pin) + num(2, millivolts))
+
+
+def time_grant(ns: int) -> bytes:
+    return sub(40, num(1, ns))
 
 
 def bus_reply(correlation_id: int, data: bytes, i2c: bool, ack=True) -> bytes:

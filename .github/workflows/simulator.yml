@@ -65,8 +65,8 @@ jobs:
       matrix: ${{ fromJSON(needs.plan.outputs.runs) }}
     env:
       CARGO_TERM_COLOR: always
-      ESP_EMU_VERSION: 1.1.0
-      ESP_EMU_SHA256: bcb940dcf48aa6a1b62dbdc4abc37f05431710f4040d9e2504723a5ea4fd5de9
+      ESP_EMU_VERSION: 1.7.0
+      ESP_EMU_SHA256: 1f76d0a7857846cbbb5d2f0c2ab56bc1c3109097722e003b859b9c6b544dc95d
       ESPFLASH_VERSION: v4.7.0
       NVS_TOOL_VERSION: 0.2.3
       HW: ${{ matrix.hw }}
@@ -148,6 +148,16 @@ jobs:
             echo "::error::Failed scenarios: ${failed[*]}"
             exit 1
           fi
+
+      - name: Provision over BLE
+        if: matrix.suite == 'scenarios' && matrix.shard == 1 && !cancelled()
+        working-directory: firmware
+        env:
+          SIM_HW: ${{ matrix.hw }}
+        run: |
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" install --quiet 'bumble==0.0.236'
+          timeout 600 "$RUNNER_TEMP/venv/bin/python" sim/ble_phone.py --test
 
       # the log names a failing seed; the uploaded actions.json / day.json replays it
       - name: Fuzz

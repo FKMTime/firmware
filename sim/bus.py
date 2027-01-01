@@ -56,6 +56,9 @@ MATRIX_IN = 3
 MATRIX_ACK = 7  # unconnected on the PCB: the sim build's handshake for each matrix row
 SPI_SCK, SPI_MISO, SPI_MOSI = 4, 5, 6
 BATTERY_PAD = 2  # ADC1 channel 2
+# v3: the chip runs this far, then waits until the host has read every edge up to there. Bit-banging
+# the shift registers makes more edges than the host can follow, and the emulator drops the rest.
+V3_QUANTUM_NS = 500_000
 
 
 # ── boards ──────────────────────────────────────────────────────────────────────────────────
@@ -84,7 +87,7 @@ class Board:
             self.buzzer = None  # (Hz, duty %) while it sounds
             self.sw1 = None  # v5 power key: [start ns, end ns, press reported]
             # v5 off: the PMIC off, the chip held in reset (EN low); SW1 then on the host's clock,
-            # [start s, end s] (esp-emu 1.1.0 runs the emulated clock unpaced while EN is low)
+            # [start s, end s] (esp-emu (1.7.0) runs the emulated clock unpaced while EN is low)
             self.en_low, self.sw1_off = False, None
 
     def claims(self) -> list:
@@ -98,7 +101,7 @@ class Board:
         # pad, low outside the latch pulse, stands in for it, and the chain's CS output decides.
         return [cosim.gpio_claim(drive=[MATRIX_IN, MATRIX_ACK], watch=[SR_DATA, SR_CLOCK, SR_LATCH]),
                 cosim.spi_claim(SR_LATCH, SPI_SCK, SPI_MOSI, SPI_MISO),
-                cosim.analog_claim(BATTERY_PAD)]
+                cosim.analog_claim(BATTERY_PAD), cosim.time_claim()]
 
     def attached(self, pin_levels: int):
         if self.hw == "v3":
@@ -306,10 +309,8 @@ class Board:
             if self.battery <= p2:
                 mv = v1 + (self.battery - p1) * (v2 - v1) / (p2 - p1)
                 break
-        read = (mv - 66.6103) / 1.69874
-        # esp-emu's conversion with the chip's calibration reads 0.9524 mV + 76 (measured); 1 mV
-        # more, as the firmware truncates the percent
-        return round((read - 76) / 0.9524) + 1
+        # 1 mV more, as the firmware truncates the percent
+        return round((mv - 66.6103) / 1.69874) + 1
 
     # host commands
     def command(self, line: str) -> bool:
@@ -419,6 +420,7 @@ class Bus:
 
     def __init__(self, port: int, board: Board, alive):
         self.board, self.link, self.wlock, self.pending = board, None, threading.Lock(), []
+        self.due = 0.0  # v3: when, on the host's clock, the chip may run its next quantum
         board.send = self.send
         threading.Thread(target=self.run, args=(port, alive), daemon=True).start()
 
@@ -438,6 +440,9 @@ class Bus:
         link.send(cosim.register(f"fkm-{b.hw}", b.claims()))
         while (frame := link.recv()) is not None:
             _, t, m = frame
+            if 41 in m:  # TimeWaiting
+                self.grant()
+                continue
             with b.lock:
                 if 9 in m:  # ChipReset: a new timeline from `t`
                     b.chip_reset(cosim.decode(m[9]).get(1, 0), t)
@@ -461,6 +466,15 @@ class Bus:
                         link.send(*self.pending)
                         self.pending = []
                     b.attached(ack.get(7, 0))
+
+    def grant(self):
+        """v3: lets the chip run one more quantum, at most at real time (the emulator does not pace
+        a clock somebody else holds)."""
+        now = time.monotonic()
+        self.due = max(self.due + V3_QUANTUM_NS / 1e9, now - 0.02)  # catches up 20 ms at most
+        if self.due > now:
+            time.sleep(self.due - now)
+        self.send(cosim.time_grant(V3_QUANTUM_NS))
 
     def request(self, r: dict):
         cid = r.get(1, 0)
