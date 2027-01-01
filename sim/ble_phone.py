@@ -1,14 +1,18 @@
 #!/usr/bin/env python3
 """BLE "phone" that provisions Wi-Fi over wifimanager's GATT service (Bumble).
 
-Start this first, then the firmware in provisioning mode:
-    venv/bin/python sim/ble_phone.py   # a venv with Bumble, see sim/patches/README.md
+With --test it also builds and starts the firmware, and succeeds once that got an IP address from
+the network it was given. Without, start this first, then the firmware in provisioning mode:
+    venv/bin/python sim/ble_phone.py   # a venv with Bumble, see sim/README.md
     SIM_PROVISION=1 SIM_BLE=tcp:localhost:9544 sim/run.sh
 """
 
 import asyncio
 import json
+import os
+import signal
 import sys
+from pathlib import Path
 
 from bumble import hci
 from bumble.controller import Controller
@@ -41,6 +45,45 @@ for name in ("on_hci_le_set_privacy_mode_command", "on_hci_le_clear_resolving_li
         setattr(Controller, name, ack_ok)
 
 
+async def firmware():
+    """Runs the firmware unprovisioned, until it has an IP address (True) or exits (False)."""
+    env = os.environ | {"SIM_PROVISION": "1", "SIM_BLE": "tcp:localhost:9544"}
+    proc = await asyncio.create_subprocess_exec(
+        Path(__file__).with_name("run.sh"), env=env, start_new_session=True, limit=1 << 20,
+        stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.STDOUT)
+    try:
+        async for line in proc.stdout:
+            text = line.decode(errors="replace").rstrip()
+            print(text, flush=True)
+            if "Got IP" in text:
+                return True
+        return False
+    finally:
+        if proc.returncode is None:
+            os.killpg(proc.pid, signal.SIGTERM)
+            await proc.wait()
+
+
+async def test():
+    """The phone and the firmware together; 0 once the firmware is on the network."""
+    phone, fw = asyncio.create_task(main()), asyncio.create_task(firmware())
+    try:
+        async with asyncio.timeout(900):  # a first build takes minutes
+            await asyncio.wait({phone, fw}, return_when=asyncio.FIRST_COMPLETED)
+            if phone.done():
+                phone.result()  # raises what went wrong
+            joined = await fw  # nothing else gives it a network than the phone's setup
+    except TimeoutError:
+        joined = False
+    finally:
+        for task in (phone, fw):
+            task.cancel()
+        await asyncio.gather(phone, fw, return_exceptions=True)
+    print("[phone] PASSED" if joined else "[phone] FAILED: the firmware got no IP address", flush=True)
+    return 0 if joined else 1
+
+
 async def main():
     link = LocalLink()
     emu = await open_transport("tcp-server:_:9544")
@@ -65,7 +108,7 @@ async def main():
 
     phone.on("advertisement", on_adv)
     await phone.start_scanning()
-    address = await asyncio.wait_for(found, 120)
+    address = await asyncio.wait_for(found, 900 if "--test" in sys.argv[1:] else 120)
     await phone.stop_scanning()
 
     conn = await phone.connect(address, timeout=15)
@@ -90,4 +133,4 @@ async def main():
 
 
 if __name__ == "__main__":
-    sys.exit(asyncio.run(main()))
+    sys.exit(asyncio.run(test() if "--test" in sys.argv[1:] else main()))

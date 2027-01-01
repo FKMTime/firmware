@@ -1,6 +1,6 @@
 # Running the firmware in esp-emu
 
-[esp-emu](https://github.com/espressif/esp-emulator) (Espressif, 1.1.0) runs the real ESP32-C3
+[esp-emu](https://github.com/espressif/esp-emulator) (Espressif, 1.7.0) runs the real ESP32-C3
 image with Wi-Fi. The firmware runs its real drivers against the board's devices: `sim/bus.py` is
 the board on esp-emu's co-simulation bus (`--cosim-tcp`, framing in `sim/cosim.py`). It claims
 the pads the PCB wires (`SIM_HW=v3|v4|v5`, `--hw v3|v4|v5`; v4 is the default, v5 is v4 with the
@@ -14,12 +14,12 @@ it watches and drives the inputs on the emulated clock, around the device models
 | v3 LCD | 74HC595 chain decoded from the GPIO10/21/1 (data/clock/latch) edges, each at its emulated time → HD44780 on the second register (RS, E, DB4–7, backlight): 8-bit power-on state, 4-bit nibble pairing, DDRAM/CGRAM, entry mode/shift; a transfer starting within the busy time (37/41 µs, 1.52 ms for clear/home) is lost. Printed as a 16×2 box |
 | RFID | MFRC522 register model (v4/v5: I2C 0x28, v3: SPI while the shift register's CS output is low) answering the real esp-hal-mfrc522 driver: REQA/anticollision/select/HLTA, MFAuthent against the card's sector trailer, MIFARE read/write. `card <uid>` holds a 1K card in the field for 3 s of emulated time; what is written to a card stays on it |
 | Buttons | `btn <1-4> [ms]` (1 inspect, 2 delegate, 3 submit, 4 penalty). v4/v5: GPIO0–3 high for `ms` of emulated time, from 5 ms after the command; v3: the matrix (shift register row × GPIO3), see below. A press of a button that is still down on the emulated clock (sent faster than the emulator runs) starts 50 ms after it is let go |
-| Battery | `bat <0-100>` (starts at 100), `usb on\|off` (v4/v5, starts unplugged). v4: BQ27441 on I2C 0x55 (charge, voltage, average current: +300 mA charging on USB until full, 0 when full, −60 mA on the cell; the firmware shows "charging" from 0 up); v5: AXP2101, see below; v3: the divider's voltage on GPIO2 (ADC1 channel 2), read by esp-emu's ADC model (`bus.py` evens out its calibration curve) |
+| Battery | `bat <0-100>` (starts at 100), `usb on\|off` (v4/v5, starts unplugged). v4: BQ27441 on I2C 0x55 (charge, voltage, average current: +300 mA charging on USB until full, 0 when full, −60 mA on the cell; the firmware shows "charging" from 0 up); v5: AXP2101, see below; v3: the divider's voltage on GPIO2 (ADC1 channel 2), read by esp-emu's ADC model |
 | v5 PMIC | AXP2101 on I2C 0x34 with its IRQ line on GPIO5 and the power key SW1 (`sw1 [ms]`), see below |
 | Buzzer (v4/v5) | the LEDC waveform on GPIO4 (co-sim `PwmState`): `@buzzer on freq=<Hz> duty=<%>` / `@buzzer off` on the console |
 | Stackmat | the real UART1 driver; `sim/stackmat.py` plays the timer |
 | Wi-Fi setup | the host writes Wi-Fi + server url into the image's NVS partition (`bus.py nvs`, esp-nvs-partition-tool); the firmware also adds itself to the server (`auto_add`) |
-| BLE | starts (patched esp-radio), but esp-emu never answers its HCI commands: no BLE flows yet (see below) |
+| BLE | esp-radio's controller against a virtual Bumble one; `sim/ble_phone.py` plays the phone that provisions Wi-Fi (see below) |
 | Sleep | off |
 
 The firmware's `sim` feature (`SIM_CLIPPY=1 sim/run.sh` lints it) only adds what the host can't
@@ -32,17 +32,17 @@ the v3 matrix handshake below. Faults the host injects: `lcd glitch|drop|reset` 
 The v3 button matrix: on every latch the host drives GPIO3 for the row the first shift register
 selects. It hears the latch only after esp-emu has passed it on, long after the firmware's next
 instruction reads GPIO3, so it also drives the row's parity on GPIO7 (unconnected on the PCB),
-and the sim build waits for that (at most 5 ms) before reading the row. Those waits slow v3 down
-to about 2/3 of real time.
+and the sim build waits for that (at most 5 ms) before reading the row.
+
+Bit-banging makes more edges than the host can follow, and esp-emu drops what a consumer does not
+read in time. So on v3 the host holds the chip's clock (co-sim `TimeClaim`): it lets the chip run
+half a millisecond at a time and grants the next one when it has read everything up to there.
 
 On v3 the SPI controller puts no chip select on a pad (the MFRC522's is a shift register
 output), so esp-emu routes its transfers by a GPIO chip select's level: the board names the latch
 pad (low outside the latch pulse) as one, and listens while the chain's CS output is low.
 
-`sim/run.sh` builds against patched copies of esp-hal (an I2C check esp-emu's model trips) and
-esp-radio (BLE bring-up behind the ESP-IDF names esp-emu intercepts), without touching
-`Cargo.lock`. The patches are in `sim/patches/` (see its README); the patched crates go to
-`target/sim-patches/`. Control port `127.0.0.1:5557` takes `reset` (flash kept). esp-emu's own
+Control port `127.0.0.1:5557` takes `reset` (flash kept). esp-emu's own
 log goes to `target/sim-<hw>.emu.log` (`firmware.emu.log` beside a monkey run's `firmware.log`).
 
 Tools: esp-emu and esp-nvs-partition-tool are taken from `PATH`, else `~/.local/bin` (the tool
@@ -83,7 +83,8 @@ python3 sim/stackmat.py                           # terminal 3: start | stop | r
 ```
 
 `sim/run.sh` takes the device commands above; `state` and `wifi off|on` go to the firmware.
-`SIM_HW=v3|v5` picks the board; arguments after `sim/run.sh` go to esp-emu (e.g. `--timeout 60s`).
+`sim/stackmat.py` sends at real time, so when the emulator runs slower the station sees the timer late
+(`web.py` and `monkey.py` pace it on the emulated clock). `SIM_HW=v3|v5` picks the board; arguments after `sim/run.sh` go to esp-emu (e.g. `--timeout 60s`).
 `192.168.4.1` is this machine inside the emulator. Without `SIM_WS_URL` the firmware uses mDNS,
 which doesn't get answers through esp-emu's relay on macOS. Cards in micro-connector's `tests.json`:
 `69420` (competitor), `3004425529` (judge).
@@ -132,28 +133,28 @@ esp-emu joins the firmware's AP and gets a lease from its DHCP server (`RUST_LOG
 the panel is forwarded to `127.0.0.1:18080`. Bad setups (invalid JSON, wrong password, unknown
 network) are logged and the AP keeps running.
 
-## BLE (not working yet)
+## BLE provisioning
 
-esp-emu 1.1.0 does not run BLE for esp-radio firmware yet (esp-emulator issue #44). It intercepts
-the patched esp-radio and receives the first HCI command (`BLE HCI: Reset`), but never calls
-esp-radio's `notify_host_recv`/`notify_host_send_available`, so no response arrives and the host
-stack waits forever; AP provisioning keeps working next to it. `SIM_BLE=tcp:localhost:9544
-sim/run.sh` would connect the firmware to a Bumble controller, e.g. `venv/bin/python
-sim/ble_phone.py` (Bumble, see `sim/patches/README.md`, a "phone" for BLE provisioning), but with
-`--ble-hci` esp-emu 1.1.0 hangs before it runs the firmware.
+```sh
+python3 -m venv venv && venv/bin/pip install 'bumble>=0.0.220,<0.1'
+venv/bin/python sim/ble_phone.py --test         # builds and starts the firmware too, checks it joins
+venv/bin/python sim/ble_phone.py                # or only the phone, and in a second terminal:
+SIM_PROVISION=1 SIM_BLE=tcp:localhost:9544 sim/run.sh
+```
+
+[Bumble](https://github.com/google/bumble) is the Bluetooth controller on the firmware's side and the
+phone on the other: it finds the `FKM-…` advertisement, reads the scan results and writes the setup
+over wifimanager's GATT service.
 
 A solve: `card 69420`, `btn 1`, stackmat `start` … `stop`, `btn 3`, `card 3004425529`, `card 69420`.
 
-Cargo prints "patch `esp-hal` … was not used" for the separately built std library; the firmware
-does use the patched copy.
-
 ## In CI
 
-`.github/workflows/simulator.yml` replays `sim/scenarios/` on every pull request here and in
-micro-connector, and fuzzes and plays competition days on v3, v4 and v5 every night with new seeds.
-Each side runs against the other's `master`, so a change that needs both goes in one repository
-first. Actions → Simulator starts a nightly run by hand. A failed run uploads its `sim/out/` as an
-artifact.
+`.github/workflows/simulator.yml` replays `sim/scenarios/` and provisions a station over BLE on
+every pull request here and in micro-connector, and fuzzes and plays competition days on v3, v4 and
+v5 every night with new seeds. Each side runs against the other's `master`, so a change that needs
+both goes in one repository first. Actions → Simulator starts a nightly run by hand. A failed run
+uploads its `sim/out/` as an artifact.
 
 ## Monkey (robustness fuzzing)
 

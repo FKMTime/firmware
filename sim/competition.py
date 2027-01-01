@@ -425,7 +425,7 @@ class Station(M.Run):
         bin_ = run_dir / f"dev{n}.bin"
         shutil.copy(image[0], bin_)
         self.emu = M.Emu(bin_, image[1], ports, run_dir / f"firmware{n}.log", efuse, hw=args.hw)
-        self.stackmat = M.Stackmat(ports["uart1"])
+        self.stackmat = M.Stackmat(ports["uart1"], lambda: self.emu.board.now)
         self.esp, self.ledger = None, None
         self.disturbed = False  # a Wi-Fi blip / server restart touched the current attempt
 

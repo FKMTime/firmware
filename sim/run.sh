@@ -1,6 +1,6 @@
 #!/bin/sh
-# Builds the `sim` firmware against the esp-emu patched crates and runs it in esp-emu with the
-# host device models on its co-simulation bus (sim/bus.py). The patches are in sim/patches/.
+# Builds the `sim` firmware and runs it in esp-emu with the host device models on its
+# co-simulation bus (sim/bus.py).
 #   sim/run.sh                 mdns finds the server
 #   SIM_WS_URL=ws://192.168.4.1:8080 sim/run.sh     fixed url (192.168.4.1 = this machine)
 #   SIM_PROVISION=1 sim/run.sh  no seeded Wi-Fi: AP provisioning, panel on http://127.0.0.1:18080
@@ -17,39 +17,32 @@ cd "$(dirname "$0")/.."
 HW="${SIM_HW:-v4}"
 case "$HW" in v3 | v5) T=target/sim-$HW ;; v4) T=target/sim ;; *) echo "SIM_HW must be v3, v4 or v5" >&2; exit 2 ;; esac
 mkdir -p "$T"
-PATCHES=""
-locked() { grep -A1 "^name = \"$1\"\$" Cargo.lock | sed -n 's/^version = "\(.*\)"/\1/p'; }
-for CRATE in esp-hal esp-radio; do
-    DIR=$(sim/patches/apply.sh "$CRATE-$(locked "$CRATE")")
-    PATCHES="$PATCHES --config patch.crates-io.$CRATE.path=\"$DIR\""
-done
+PATCH=""
 if [ -n "${SIM_WIFIMANAGER:-}" ]; then
-    PATCHES="$PATCHES --config patch.crates-io.esp-hal-wifimanager.path=\"$SIM_WIFIMANAGER\""
-fi
-
-# the patches must not leak into the committed lockfile; one build at a time, or a second build
-# would back up the first one's patched lockfile
-LOCK=target/sim-build.lock
-mkdir -p target
-while ! mkdir "$LOCK" 2>/dev/null; do sleep 1; done
-cp Cargo.lock "$T/Cargo.lock.bak"
-trap 'cp "$T/Cargo.lock.bak" Cargo.lock; rmdir "$LOCK"' EXIT
-trap 'exit 1' INT TERM
-# shellcheck disable=SC2086 # PATCHES holds several --config arguments
-if [ -n "${SIM_WIFIMANAGER:-}" ]; then
+    PATCH="--config patch.crates-io.esp-hal-wifimanager.path=\"$SIM_WIFIMANAGER\""
+    # the patch must not leak into the committed lockfile; one build at a time, or a second build
+    # would back up the first one's patched lockfile
+    LOCK=target/sim-build.lock
+    while ! mkdir "$LOCK" 2>/dev/null; do sleep 1; done
+    cp Cargo.lock "$T/Cargo.lock.bak"
+    trap 'cp "$T/Cargo.lock.bak" Cargo.lock; rmdir "$LOCK"' EXIT
+    trap 'exit 1' INT TERM
     # a local version differing from the lockfile's would otherwise be ignored by the patch
-    cargo update -q -p esp-hal-wifimanager $PATCHES
+    # shellcheck disable=SC2086 # PATCH holds two arguments
+    cargo update -q -p esp-hal-wifimanager $PATCH
 fi
 if [ -n "${SIM_CLIPPY:-}" ]; then
     # shellcheck disable=SC2086
-    CARGO_TARGET_DIR=$T cargo clippy --no-default-features --features $HW,sim $PATCHES -- -D warnings
+    CARGO_TARGET_DIR=$T cargo clippy --no-default-features --features $HW,sim $PATCH -- -D warnings
     exit
 fi
 # shellcheck disable=SC2086
-CARGO_TARGET_DIR=$T cargo build -r --no-default-features --features $HW,sim $PATCHES
-cp "$T/Cargo.lock.bak" Cargo.lock
-rmdir "$LOCK"
-trap - EXIT
+CARGO_TARGET_DIR=$T cargo build -r --no-default-features --features $HW,sim $PATCH
+if [ -n "$PATCH" ]; then
+    cp "$T/Cargo.lock.bak" Cargo.lock
+    rmdir "$LOCK"
+    trap - EXIT
+fi
 
 ELF=$T/riscv32imc-unknown-none-elf/release/fkm-firmware
 espflash save-image --chip esp32c3 --merge --partition-table partitions.csv "$ELF" "$T/sim.bin"

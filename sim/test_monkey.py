@@ -1,6 +1,9 @@
 """Checks replay execution without starting an emulator or connector."""
 import json
+import socket
 import tempfile
+import threading
+import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -22,6 +25,38 @@ class DelegateRecovery(unittest.TestCase):
         run.server.ctl.assert_called_once_with(cmd="resolve", sessionId="b", status="resolved",
                                                noCards=True)
         self.assertEqual(run.state.call_count, 2)
+
+
+class StackmatPace(unittest.TestCase):
+    def setUp(self):
+        self.now, self.received = 0, 0
+        self.listener = socket.create_server(("127.0.0.1", 0))
+        threading.Thread(target=self.read, daemon=True).start()
+        self.stackmat = monkey.Stackmat(self.listener.getsockname()[1], lambda: self.now)
+
+    def tearDown(self):
+        self.stackmat.alive = False
+        self.listener.close()
+
+    def read(self):
+        conn, _ = self.listener.accept()
+        with conn:
+            while data := conn.recv(4096):
+                self.received += len(data)
+
+    def frames(self) -> int:
+        time.sleep(0.1)  # longer than a frame takes at 1200 baud
+        return self.received // 10
+
+    def test_sends_no_more_than_the_emulated_line_carries(self):
+        frame = monkey.Stackmat.FRAME_NS
+        self.assertEqual(self.frames(), 0)  # the emulated clock stands still
+        self.now = frame
+        self.assertEqual(self.frames(), 1)
+        self.now = 10 * frame  # a jump is not made up for, or the frames would queue up
+        self.assertEqual(self.frames(), 2)
+        self.now = 1  # the chip restarted
+        self.assertEqual(self.frames(), 3)
 
 
 class ReplayExecution(unittest.TestCase):

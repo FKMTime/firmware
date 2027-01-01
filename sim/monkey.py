@@ -8,8 +8,8 @@ reboots, hangs or softlocks, and never sends inconsistent solves to the server.
   python3 sim/monkey.py --hw v3 --seeds 1-6                   # v3 hardware (character LCD)
 
 Needs: esp-emu on PATH (or ~/.local/bin), a built micro-connector with the fake FKMTime (--mc,
-default SIM_MC, else a micro-connector checkout beside this one, else ~/projects/micro-connector),
-the sim patches (see sim/README.md). Failures go to sim/out/<seed>/.
+default SIM_MC, else a micro-connector checkout beside this one, else ~/projects/micro-connector).
+Failures go to sim/out/<seed>/.
 """
 import argparse
 import json
@@ -259,9 +259,13 @@ class Server:
 
 
 class Stackmat:
-    """Fake gen4 stackmat on esp-emu's UART1 bridge (frames as in sim/stackmat.py)."""
+    """Fake gen4 stackmat on esp-emu's UART1 bridge (frames as in sim/stackmat.py). `clock`: the
+    emulated ns. A frame fills its time on the line, so one sent for every 83 ms of the host's
+    clock would queue up whenever the emulator runs slower, and never catch up again."""
+    FRAME_NS = 10 * 10 * 1_000_000_000 // 1200  # 10 bytes at 1200 baud
 
-    def __init__(self, port: int):
+    def __init__(self, port: int, clock):
+        self.clock = clock
         self.port, self.state, self.started, self.shown, self.plugged = port, b"I", 0.0, 0, True
         self.garbage, self.stopped_times, self.lock = 0, [], threading.Lock()
         self.longest_run = 0.0  # s; a button (or unplug) can stop a solve before the timer does
@@ -291,8 +295,13 @@ class Stackmat:
                 self.garbage += 1
 
     def run(self):
-        sock = None
+        sock, sent = None, 0
         while self.alive:
+            now = self.clock()
+            if 0 <= now - sent < self.FRAME_NS:  # (less than `sent`: a reset restarted the clock)
+                time.sleep(0.002)
+                continue
+            sent = now
             if sock is None:
                 try:
                     sock = socket.create_connection(("127.0.0.1", self.port), timeout=1)
@@ -310,7 +319,6 @@ class Stackmat:
                     sock.sendall(data)
             except OSError:
                 sock = None
-            time.sleep(10 * 10 / 1200)
 
 
 # ── one run ─────────────────────────────────────────────────────────────────────────────────
@@ -643,7 +651,7 @@ class Run:
     def execute(self, deadline):
         self.server.start()
         self.emu = Emu(*self.image, self.ports, self.dir / "firmware.log", hw=self.args.hw)
-        self.stackmat = Stackmat(self.ports["uart1"])
+        self.stackmat = Stackmat(self.ports["uart1"], lambda: self.emu.board.now)
         self.t0 = time.monotonic()
         try:
             self.boot()
