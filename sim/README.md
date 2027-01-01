@@ -68,7 +68,7 @@ cell insert without USB), the low-charge IRQs (the firmware leaves them off), th
 mode (`SOFT_OFF` is off), the 6 s hold that turns it off without the firmware. Power cycle
 (`web.py`'s button, the monkey's `power`) acts as SW1 off and on.
 
-esp-emu 1.1.0 runs the emulated clock unpaced while EN is low: it floods `ClockSync`, logs
+esp-emu (1.7.0) runs the emulated clock unpaced while EN is low: it floods `ClockSync`, logs
 "tcp:1 is not reading; N frame(s) dropped" and keeps a core busy while the station is off, and the
 board needs up to a second to catch up after a power-on. While off, SW1 is timed on the host's
 clock.
@@ -84,7 +84,8 @@ python3 sim/stackmat.py                           # terminal 3: start | stop | r
 
 `sim/run.sh` takes the device commands above; `state` and `wifi off|on` go to the firmware.
 `sim/stackmat.py` sends at real time, so when the emulator runs slower the station sees the timer late
-(`web.py` and `monkey.py` pace it on the emulated clock). `SIM_HW=v3|v5` picks the board; arguments after `sim/run.sh` go to esp-emu (e.g. `--timeout 60s`).
+(`web.py` and `monkey.py` pace it on the emulated clock). `SIM_HW=v3|v5` picks the
+board; arguments after `sim/run.sh` go to esp-emu (e.g. `--timeout 60s`).
 `192.168.4.1` is this machine inside the emulator. Without `SIM_WS_URL` the firmware uses mDNS,
 which doesn't get answers through esp-emu's relay on macOS. Cards in micro-connector's `tests.json`:
 `69420` (competitor), `3004425529` (judge).

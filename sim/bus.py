@@ -87,7 +87,7 @@ class Board:
             self.buzzer = None  # (Hz, duty %) while it sounds
             self.sw1 = None  # v5 power key: [start ns, end ns, press reported]
             # v5 off: the PMIC off, the chip held in reset (EN low); SW1 then on the host's clock,
-            # [start s, end s] (esp-emu 1.1.0 runs the emulated clock unpaced while EN is low)
+            # [start s, end s] (esp-emu (1.7.0) runs the emulated clock unpaced while EN is low)
             self.en_low, self.sw1_off = False, None
 
     def claims(self) -> list:
