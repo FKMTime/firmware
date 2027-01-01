@@ -515,7 +515,10 @@ class Station(M.Run):
 
     def to_idle(self):
         """Reset competitor (submit hold) and wait until idle."""
+        timed = self.st().get("time") != "-1"
         self.btn(3, RESET_HOLD + 400)
+        if timed:  # a recorded time is only thrown away once confirmed
+            self.btn(3, 120)
         self.poll(self.idle, 8000, "idle after the reset hold")
 
     def wifi_blip(self, ms):
