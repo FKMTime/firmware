@@ -32,7 +32,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
 
       - name: Check version
         env:
@@ -89,7 +89,7 @@ jobs:
           gh release create "$VERSION" --title "$VERSION" --target "$GITHUB_SHA" --generate-notes build/*
 
       - name: Checkout docs
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
         with:
           repository: FKMTime/docs
           ssh-key: ${{ secrets.DOCS_DEPLOY_KEY }}
